@@ -17,12 +17,7 @@ jobs:
 
       - name: Package tagged tree (git archive)
         shell: pwsh
-        run: |
-          $tag = ${env:GITHUB_REF_NAME}
-          git archive --format=zip "--output=lnch-$tag.zip" $tag
-          $hash = (Get-FileHash "lnch-$tag.zip" -Algorithm SHA256).Hash
-          "$hash  lnch-$tag.zip" | Set-Content SHA256SUMS
-          Get-ChildItem lnch-*.zip, SHA256SUMS | Format-Table Name, Length
+        run: ./scripts/release-local.ps1 -Tag $env:GITHUB_REF_NAME
 
       - name: Create or update release with assets
         shell: pwsh
@@ -30,9 +25,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = ${env:GITHUB_REF_NAME}
-          gh release create $tag "lnch-$tag.zip" SHA256SUMS `
+          $assets = "lnch-$tag.zip", "lnch-$tag.tar.gz", 'SHA256SUMS'
+          gh release create $tag @assets `
             --title $tag --generate-notes --verify-tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             Write-Output 'release exists - replacing assets'
-            gh release upload $tag "lnch-$tag.zip" SHA256SUMS --clobber
+            gh release upload $tag @assets --clobber
           }

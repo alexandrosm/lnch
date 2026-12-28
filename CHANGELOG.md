@@ -10,6 +10,7 @@
 - A wrong agent or terminal setting is now rejected before the project is created, `--default-agent` accepts only known agents, and `--default-agent none` clears the setting.
 - An invalid `config.json` now causes a warning, and `--default-agent` no longer overwrites it.
 - Pre-launch updates are stopped after 20 seconds, so an unresponsive server cannot block the agent. They no longer replace a newer install with an older release, and `-Version` on a Git checkout reports an error instead of being ignored.
+- The Bash installer no longer needs `unzip`, which some Git for Windows versions and Linux systems lack. Releases now include a `.tar.gz` for it; installing a release older than v1.7.0 through Bash still needs `unzip`.
 - Existing folders inside a Git repository are no longer turned into nested repositories.
 - `:yolo` works with current Codex versions; note that it also turns off Codex's sandbox. Codex accepts a prompt when resuming, and Gemini resumes its latest session.
 - Aider and OpenCode receive prompt words as a prompt instead of as file or folder names, and Aider restores its chat history on resume.

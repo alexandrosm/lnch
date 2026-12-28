@@ -12,21 +12,36 @@ DEST="${HOME:?HOME must be set}/.lnch"
 LEGACY_DEST="$HOME/.project-starter"
 VERSION="${1:-}"
 
-fetch_and_verify() {
-    local asset="lnch-$VERSION.zip" expected='' digest filename actual
-    curl -fsSL "$REPO/releases/download/$VERSION/$asset" -o "$WORK_DIR/lnch.zip"
-    curl -fsSL "$REPO/releases/download/$VERSION/SHA256SUMS" -o "$WORK_DIR/SHA256SUMS"
+listed_checksum() {
+    local digest filename
     while read -r digest filename || [[ -n "$digest" ]]; do
         filename=${filename%$'\r'}
-        if [[ ${filename#\*} == "$asset" && $digest =~ ^[[:xdigit:]]{64}$ ]]; then
-            expected=$(printf '%s' "$digest" | tr 'A-F' 'a-f')
-            break
+        if [[ ${filename#\*} == "$1" && $digest =~ ^[[:xdigit:]]{64}$ ]]; then
+            printf '%s' "$digest" | tr 'A-F' 'a-f'
+            return
         fi
     done < "$WORK_DIR/SHA256SUMS"
-    [[ -n "$expected" ]] || { echo "SHA256SUMS missing entry for $asset" >&2; exit 1; }
-    read -r actual _ < <(sha256sum -b "$WORK_DIR/lnch.zip")
+}
+
+fetch_release() {
+    local url="$REPO/releases/download/$VERSION" asset="lnch-$VERSION.tar.gz" expected actual
+    curl -fsSL "$url/SHA256SUMS" -o "$WORK_DIR/SHA256SUMS"
+    expected=$(listed_checksum "$asset")
+    if [[ -z "$expected" ]]; then
+        # Releases before v1.7.0 have only a zip.
+        asset="lnch-$VERSION.zip"
+        expected=$(listed_checksum "$asset")
+    fi
+    [[ -n "$expected" ]] || { echo "SHA256SUMS lists no archive for $VERSION" >&2; exit 1; }
+    curl -fsSL "$url/$asset" -o "$WORK_DIR/$asset"
+    read -r actual _ < <(sha256sum -b "$WORK_DIR/$asset")
     [[ $actual == "$expected" ]] || { echo "checksum mismatch for $asset" >&2; exit 1; }
     echo 'checksum verified'
+    if [[ $asset == *.zip ]]; then
+        unzip -q "$WORK_DIR/$asset" -d "$payload"
+    else
+        tar -xz -C "$payload" < "$WORK_DIR/$asset"
+    fi
 }
 
 if [[ -e "$DEST/.git" ]]; then
@@ -59,8 +74,7 @@ else
             curl -fsSL "$REPO/archive/refs/heads/main.tar.gz" | tar -xz -C "$payload" --strip-components=1
         fi
     else
-        fetch_and_verify
-        unzip -q "$WORK_DIR/lnch.zip" -d "$payload"
+        fetch_release
     fi
 
     for required in Lnch.ps1 entry.ps1 install.sh shell/lnch.sh; do

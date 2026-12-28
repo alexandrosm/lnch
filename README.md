@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/alexandrosm/lnch/main/bootstrap.ps1 | iex
 Install a specific release, SHA256-verified:
 
 ```powershell
-& ~\.lnch\bootstrap.ps1 -Version v1.5.0   # after initial install
+& ~\.lnch\bootstrap.ps1 -Version v1.7.0   # after initial install
 ```
 
 The next launch updates it again unless `LNCH_NO_UPDATE_CHECK=1` is set. On a Git checkout, `-Version` changes nothing and prints the `git checkout` command to use instead.
@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 
 All three download the repo to `~\.lnch` and wire up that shell's face (the PowerShell bootstrap also wires bash when it detects it). Re-running any of them updates an existing install. The PowerShell launch path also runs the bootstrap before every agent launch, without a cached-version gate. Uninstall per shell: `uninstall.ps1`, `uninstall.sh`, `install-cmd.ps1 -Remove` from the installed folder.
 
-Both bootstraps unpack downloads in a temporary directory and check for the required entry points before updating an existing install. Tagged releases must match the archive's exact `SHA256SUMS` entry. Only shipped files are replaced: projects under `~/.lnch/projects` and a custom `agents.json` stay in place. A failed checksum, extraction, or entry-point check leaves the installed files and shell hooks untouched. Git checkouts still update with `git pull --ff-only`; the Bash bootstrap's fallback to `main` keeps existing archive installs in archive form.
+Both bootstraps unpack downloads in a temporary directory and check for the required entry points before updating an existing install. Tagged releases must match the archive's exact `SHA256SUMS` entry. Installing a release older than v1.7.0 through Bash needs `unzip`. Only shipped files are replaced: projects under `~/.lnch/projects` and a custom `agents.json` stay in place. A failed checksum, extraction, or entry-point check leaves the installed files and shell hooks untouched. Git checkouts still update with `git pull --ff-only`; the Bash bootstrap's fallback to `main` keeps existing archive installs in archive form.
 
 Existing project-starter shell hooks and settings migrate automatically: profile/rc markers are replaced, `%APPDATA%\project-starter` moves to `%APPDATA%\lnch`, and `.ps-project.json` files become `.lnch.json` on first access. The old `start` override is not retained. Neither bootstrap deletes `~/.project-starter`; move any projects you still use before removing that directory yourself.
 
@@ -348,4 +348,4 @@ The offline PowerShell bootstrap suite uses local release archives and isolated 
 
 The update suite uses a real local Git remote and installed child processes: same-version commits must reach the agent before inline and managed launches, and an actual failed pull must still permit launch. Agent-selection regressions cover stale metadata, native activity, child-session exclusion, duplicate folder names, scaffold files, explicit overrides, failed starts, handoffs, and dashboard consistency.
 
-PSScriptAnalyzer gates every push (settings: `tests/PSScriptAnalyzerSettings.psd1`). CI runs everything on `windows-latest`; tag pushes are packaged into GitHub Releases with SHA256SUMS (`scripts/release-local.ps1` reproduces that locally).
+PSScriptAnalyzer gates every push (settings: `tests/PSScriptAnalyzerSettings.psd1`). CI runs everything on `windows-latest`. `scripts/release-local.ps1 -Tag vX.Y.Z` tags and packages a release: a zip for the PowerShell installer, a `.tar.gz` for the Bash one, and `SHA256SUMS`.

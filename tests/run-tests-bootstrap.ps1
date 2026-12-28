@@ -22,7 +22,10 @@ $downloadState = @{ Archive = $null; Hash = $null }
 Set-Item Function:\Invoke-WebRequest -Value ({
     param($Uri, $OutFile, [switch]$UseBasicParsing)
     if ($Uri.EndsWith('/SHA256SUMS')) {
-        Set-Content -LiteralPath $OutFile -Value ($downloadState.Hash + '  lnch-v99.0.0.zip') -Encoding ascii
+        Set-Content -LiteralPath $OutFile -Encoding ascii -Value @(
+            (('0' * 64) + '  lnch-v99.0.0.tar.gz')
+            ($downloadState.Hash + '  lnch-v99.0.0.zip')
+        )
     } else {
         Copy-Item -LiteralPath $downloadState.Archive -Destination $OutFile -Force
     }

@@ -16,29 +16,35 @@ if ($LASTEXITCODE -ne 0) {
     Write-Output ("created tag {0}" -f $Tag)
 }
 
-$zipPath = Join-Path $repoRoot "lnch-$Tag.zip"
-git archive --format=zip "--output=$zipPath" $Tag
+# The PowerShell installer uses the zip. The Bash one uses the tar.gz, because many
+# machines have no unzip.
+$sums = ''
+foreach ($format in 'zip', 'tar.gz') {
+    $asset = "lnch-$Tag.$format"
+    $path = Join-Path $repoRoot $asset
+    git archive "--format=$format" "--output=$path" $Tag
+    if ($LASTEXITCODE -ne 0) { throw "failed to package $asset" }
+    $size = (Get-Item -LiteralPath $path).Length
+    if ($size -lt 1000) { throw "$asset is suspiciously small - refusing" }
 
-$sha = [System.Security.Cryptography.SHA256]::Create()
-try {
-    $stream = [System.IO.File]::OpenRead($zipPath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $bytes = $sha.ComputeHash($stream)
+        $stream = [System.IO.File]::OpenRead($path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        } finally {
+            $stream.Dispose()
+        }
     } finally {
-        $stream.Dispose()
+        $sha.Dispose()
     }
-} finally {
-    $sha.Dispose()
+    $hash = ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
+    $sums += "$hash  $asset`n"
+    Write-Output "packaged $asset ($size bytes, sha256 $hash)"
 }
-$hash = ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
-$sumLine = "$hash  lnch-$Tag.zip`n"
-[System.IO.File]::WriteAllText((Join-Path $repoRoot 'SHA256SUMS'), $sumLine, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText((Join-Path $repoRoot 'SHA256SUMS'), $sums, (New-Object System.Text.UTF8Encoding($false)))
 
-$size = (Get-Item $zipPath).Length
-Write-Output ("packaged lnch-$Tag.zip ($size bytes)")
-Write-Output ("sha256    = $hash")
-if ($size -lt 1000) { throw 'archive suspiciously small - refusing' }
 Write-Output 'publish:'
-Write-Output ("  gh release create {0} lnch-{0}.zip SHA256SUMS --title {0} --generate-notes" -f $Tag)
+Write-Output ("  gh release create {0} lnch-{0}.zip lnch-{0}.tar.gz SHA256SUMS --title {0} --generate-notes" -f $Tag)
 Write-Output 'replace existing assets:'
-Write-Output ("  gh release upload {0} lnch-{0}.zip SHA256SUMS --clobber" -f $Tag)
+Write-Output ("  gh release upload {0} lnch-{0}.zip lnch-{0}.tar.gz SHA256SUMS --clobber" -f $Tag)

@@ -5,14 +5,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-ARCHIVE="$WORK/lnch-vtest.zip"
-git -C "$ROOT" archive --format=zip --output="$ARCHIVE" HEAD
+ARCHIVE="$WORK/lnch-vtest.tar.gz"
+git -C "$ROOT" archive --format=tar.gz --output="$ARCHIVE" HEAD
 read -r HASH _ < <(sha256sum -b "$ARCHIVE")
-printf '%s  lnch-vtest.zip\n' "$HASH" > "$WORK/SHA256SUMS"
+# The zip is for PowerShell. Its checksum is wrong here, so using it would fail.
+printf '%064d  lnch-vtest.zip\n%s  lnch-vtest.tar.gz\n' 0 "$HASH" > "$WORK/SHA256SUMS"
 
 export HOME="$WORK/home with spaces"
-export PATH="$WORK/bin:$PATH" FIXTURE_ZIP="$ARCHIVE" FIXTURE_SUMS="$WORK/SHA256SUMS"
-export FIXTURE_TAR="$WORK/main.tar.gz" GIT_ALLOW_PROTOCOL=file
+export PATH="$WORK/bin:$PATH" FIXTURE_ARCHIVE="$ARCHIVE" FIXTURE_SUMS="$WORK/SHA256SUMS"
+export FIXTURE_TAR="$WORK/main.tar.gz" UNZIP_LOG="$WORK/unzip.log" GIT_ALLOW_PROTOCOL=file
 mkdir -p "$WORK/bin" "$HOME" "$WORK/run"
 cat > "$WORK/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -33,13 +34,19 @@ while [ "$#" -gt 0 ]; do
 done
 case "$url" in
     */SHA256SUMS) cp "$FIXTURE_SUMS" "$out" ;;
-    *.zip) cp "$FIXTURE_ZIP" "$out" ;;
+    */lnch-vtest.tar.gz | */lnch-vtest.zip) cp "$FIXTURE_ARCHIVE" "$out" ;;
     */main.tar.gz) cat "$FIXTURE_TAR" ;;
     */releases/latest) exit 1 ;;  # offline: exercise the main fallback
     *) echo "unexpected curl URL: $url" >&2; exit 1 ;;
 esac
 STUB
-chmod +x "$WORK/bin/curl"
+# Many machines have no unzip, so a stand-in records when it is needed.
+cat > "$WORK/bin/unzip" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$UNZIP_LOG"
+tar -xz -C "$4" < "$2"
+STUB
+chmod +x "$WORK/bin/curl" "$WORK/bin/unzip"
 
 cd "$WORK/run"
 bootstrap() { bash "$ROOT/bootstrap.sh" "$@"; }
@@ -67,9 +74,18 @@ check_user_data() {
     [[ -f "$legacy" && $(<"$legacy") == 'unmigrated work' ]] || fail 'update lost legacy project data'
 }
 
-printf '%s *lnch-vtest.zip\r\n' "$HASH" > "$FIXTURE_SUMS"
+printf '%s *lnch-vtest.tar.gz\r\n' "$HASH" > "$FIXTURE_SUMS"
 bootstrap vtest
 check_user_data
+[[ ! -e "$UNZIP_LOG" ]] || fail 'a release with a tar.gz needed unzip'
+
+# Releases before v1.7.0 have only a zip.
+printf '%s  lnch-vtest.zip\n' "$HASH" > "$FIXTURE_SUMS"
+printf '\n# previous installed engine\n' >> "$dest/Lnch.ps1"
+bootstrap vtest
+check_user_data
+[[ -e "$UNZIP_LOG" ]] || fail 'a zip-only release was not unpacked as a zip'
+tar -xOzf "$ARCHIVE" Lnch.ps1 | cmp - "$dest/Lnch.ps1" || fail 'a zip-only release was not installed'
 
 # Mark a shipped file so a partial overlay cannot masquerade as a rejection.
 printf '\n# previous installed engine\n' >> "$dest/Lnch.ps1"
@@ -81,14 +97,14 @@ expect_rejection() {
     cmp "$WORK/previous.bashrc" "$HOME/.bashrc" || fail "$1 changed the profile"
     check_user_data
 }
-printf '%s  lnch-vtest.zip.old\n' "$HASH" > "$FIXTURE_SUMS"
+printf '%s  lnch-vtest.tar.gz.old\n' "$HASH" > "$FIXTURE_SUMS"
 expect_rejection 'a checksum for a different filename'
-printf '%064d  lnch-vtest.zip\n' 0 > "$FIXTURE_SUMS"
+printf '%064d  lnch-vtest.tar.gz\n' 0 > "$FIXTURE_SUMS"
 expect_rejection 'a bad checksum'
-FIXTURE_ZIP="$WORK/incomplete.zip"
-git -C "$ROOT" archive --format=zip --output="$FIXTURE_ZIP" HEAD Lnch.ps1 entry.ps1 install.sh
-read -r incomplete_hash _ < <(sha256sum -b "$FIXTURE_ZIP")
-printf '%s  lnch-vtest.zip\n' "$incomplete_hash" > "$FIXTURE_SUMS"
+FIXTURE_ARCHIVE="$WORK/incomplete.tar.gz"
+git -C "$ROOT" archive --format=tar.gz --output="$FIXTURE_ARCHIVE" HEAD Lnch.ps1 entry.ps1 install.sh
+read -r incomplete_hash _ < <(sha256sum -b "$FIXTURE_ARCHIVE")
+printf '%s  lnch-vtest.tar.gz\n' "$incomplete_hash" > "$FIXTURE_SUMS"
 expect_rejection 'a verified archive missing the Bash shim'
 
 # An existing archive install stays an archive on the main-branch fallback.

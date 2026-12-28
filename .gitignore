@@ -1,3 +1,4 @@
 # build/release artifacts
 lnch-*.zip
+lnch-*.tar.gz
 SHA256SUMS
