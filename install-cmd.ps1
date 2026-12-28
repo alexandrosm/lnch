@@ -1,6 +1,8 @@
 # Registers/unregisters an interactive-only doskey `lnch` macro for cmd.exe.
 # Removes legacy project-starter/start AutoRun hooks during install/remove.
-param([switch]$Remove)
+# -RefreshHook only rewrites the generated hook file; updates use it to repair one
+# written by an older version without touching the registry.
+param([switch]$Remove, [switch]$RefreshHook)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -13,6 +15,28 @@ function Get-CleanAutoRun([string]$Value) {
     if (-not $Value) { return '' }
     return (@($Value -split '&' | Where-Object { $_ -notmatch '(?i)(project-starter|lnch)' } |
         ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' & ')
+}
+
+# This file runs at the start of EVERY cmd.exe on the machine, including cmd /c
+# from other programs. %cmdcmdline% would paste the caller's command line into
+# the batch text, where cmd executes everything after its first & or |. Delayed
+# expansion only ever yields it as data.
+$hook = @(
+    '@echo off',
+    'rem lnch macro for INTERACTIVE cmd only.',
+    'setlocal enabledelayedexpansion',
+    'set "LNCH_CL=!cmdcmdline!"',
+    'if defined LNCH_CL (',
+    '    if not "!LNCH_CL:/c=!"=="!LNCH_CL!" exit /b 0',
+    '    if not "!LNCH_CL:/k=!"=="!LNCH_CL!" exit /b 0',
+    ')',
+    'endlocal',
+    ('doskey lnch="' + $cli.Replace('%', '%%') + '" $*'),
+    ''
+) -join "`r`n"
+if ($RefreshHook) {
+    if ((Get-Content -LiteralPath $bat -Raw -Encoding oem) -cne $hook) { Set-Content -LiteralPath $bat -Value $hook -Encoding oem -NoNewline }
+    return
 }
 
 if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
@@ -28,19 +52,7 @@ if ($Remove) {
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $root 'Lnch.ps1'))) { throw 'run install-cmd.ps1 from the lnch checkout' }
-$lines = @(
-    '@echo off',
-    'rem lnch macro for INTERACTIVE cmd only.',
-    'setlocal enabledelayedexpansion',
-    'set "LNCH_CL=%cmdcmdline%"',
-    'if defined LNCH_CL (',
-    '    if not "!LNCH_CL:/c=!"=="!LNCH_CL!" exit /b 0',
-    '    if not "!LNCH_CL:/k=!"=="!LNCH_CL!" exit /b 0',
-    ')',
-    ('doskey lnch="' + $cli + '" $*'),
-    'endlocal'
-)
-Set-Content -LiteralPath $bat -Value ($lines -join "`r`n") -Encoding ascii
+Set-Content -LiteralPath $bat -Value $hook -Encoding oem -NoNewline
 Remove-Item -LiteralPath $legacyBat -Force -ErrorAction SilentlyContinue
 
 $seg = "`"$bat`""

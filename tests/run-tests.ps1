@@ -19,7 +19,7 @@ $env:LNCH_PROJECTS_DIR = $Projects
 $env:LNCH_RUNTIME_DIR = Join-Path $TestRoot 'runtime'
 $env:LNCH_DISCOVERY_HOME = Join-Path $TestRoot 'home'
 $env:LNCH_WT_LOG = Join-Path $TestRoot 'wt.log'
-Remove-Item Env:WT_SESSION -ErrorAction SilentlyContinue
+Remove-Item Env:WT_SESSION, Env:CLAUDE_CONFIG_DIR, Env:GEMINI_CLI_HOME -ErrorAction SilentlyContinue
 
 $env:LNCH_NO_UPDATE_CHECK = '1'
 # redirected user-config so persisted-default/hook tests never touch real %APPDATA%
@@ -56,6 +56,16 @@ function Get-WtLaunchIds {
     @([regex]::Matches($text, '-LaunchId\s+([0-9a-fA-F-]{36})') | ForEach-Object { $_.Groups[1].Value })
 }
 function Meta([string]$p) { Get-Content -LiteralPath (Join-Path $Projects "$p\.lnch.json") -Raw }
+function Ran($Output, [string]$Line) { @($Output | Where-Object { ([string]$_).Trim() -eq $Line }).Count -eq 1 }
+function Write-Stub([string]$Name, [string]$Body) {
+    # A PATH directory of its own, so the stub is only found while a test wants it.
+    $bin = Join-Path $TestRoot ('bin-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $bin | Out-Null
+    Set-Content -LiteralPath (Join-Path $bin "$Name.cmd") -Value "@echo off`r`n$Body" -Encoding ascii
+    $bin
+}
+$omega = [string][char]0x03A9 + [char]0x00E9
+$utf8 = New-Object System.Text.UTF8Encoding($false)
 
 try {
     . (Join-Path $LnchDir 'Lnch.ps1')
@@ -131,17 +141,38 @@ try {
         $script:AgentProfiles.Remove($missingAgent)
     }
 
-    Write-Host '=== C: claude fingerprint ==='
+    Write-Host '=== C: only folders with a session are resumed by agents that insist on one ==='
     New-Item -ItemType Directory -Path (Join-Path $Projects 'beta\.claude') -Force | Out-Null
+    $out = & $__lnchFn beta build it -Here
+    Check 'C claude starts fresh without a session' (Ran $out '[claude-stub] args="build it"')
+    $out = & $__lnchFn beta :resume -Here
+    Check 'C explicit resume still goes through' (Ran $out '[claude-stub] args=-c')
+    $out = & $__lnchFn beta :pick -Here
+    Check 'C explicit pick still goes through' (Ran $out '[claude-stub] args=--resume')
+    $claudeSessions = Join-Path $env:LNCH_DISCOVERY_HOME '.claude\projects\beta'
+    New-Item -ItemType Directory -Path $claudeSessions -Force | Out-Null
+    @{ type = 'user'; cwd = (Join-Path $Projects 'beta'); sessionId = 'beta' } | ConvertTo-Json -Compress |
+        Set-Content -LiteralPath (Join-Path $claudeSessions 'beta.jsonl') -Encoding utf8
     $out = & $__lnchFn beta -Here
-    Check 'C claude'       (($out -join ' ') -match '\[claude-stub\] args=-c')
+    Check 'C claude resumes its own session' (Ran $out '[claude-stub] args=-c')
+    $out = & $__lnchFn beta :new start over -Here
+    Check 'C new starts a fresh session' (Ran $out '[claude-stub] args="start over"')
+    New-Item -ItemType Directory -Path (Join-Path $Projects 'gem') -Force | Out-Null
+    $out = & $__lnchFn gem -Agent gemini -Here
+    Check 'C gemini starts fresh without a session' (Ran $out '[gemini-stub] args=')
+    $geminiSessions = Join-Path $env:LNCH_DISCOVERY_HOME '.gemini\tmp\gem'
+    New-Item -ItemType Directory -Path (Join-Path $geminiSessions 'chats') -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $geminiSessions '.project_root') -Value (Join-Path $Projects 'gem')
+    Set-Content -LiteralPath (Join-Path $geminiSessions 'chats\session.json') -Value '{"sessionId":"gem"}'
+    $out = & $__lnchFn gem go on -Agent gemini -Here
+    Check 'C gemini resumes with a prompt' (Ran $out '[gemini-stub] args=--resume latest "go on"')
 
-    Write-Host '=== D: codex drops prompt on resume ==='
+    Write-Host '=== D: codex resumes with a prompt and its current yolo flag ==='
     New-Item -ItemType Directory -Path (Join-Path $Projects 'gamma\.codex') -Force | Out-Null
     $out = & $__lnchFn gamma some prompt -Here
-    $j = $out -join ' '
-    Check 'D resume last'  ($j -match '\[codex-stub\] args=resume --last')
-    Check 'D no prompt'    (!($j -match 'some prompt'))
+    Check 'D resume with prompt' (Ran $out '[codex-stub] args=resume --last "some prompt"')
+    $out = & $__lnchFn gamma -Yolo -Here
+    Check 'D yolo' (Ran $out '[codex-stub] args=resume --last --dangerously-bypass-approvals-and-sandbox')
 
     Write-Host '=== E: named prompt and intent ==='
     $out = & $__lnchFn theta build a snake game -Here
@@ -188,6 +219,7 @@ try {
     Check 'E5 duplicate names retain exact roots' ($duplicateAlphaRows.Count -eq 2 -and @($duplicateAlphaRows | Where-Object Root -eq ([System.IO.Path]::GetFullPath($SecondaryProjects))).Count -eq 1)
     $dashboardCreate = script:New-LnchDashboardCreateState -IdentityCandidates $identityCandidates
     $dashboardCreate.Name = 'from-tui'
+    Check 'E5 detected identity can start a project' ((script:Get-LnchDashboardCreateIdentity -CreateState $dashboardCreate).Valid)
     $dashboardCompactCreateFrame = script:Get-LnchDashboardFrame -Snapshot $dashboardSnapshot -Width 60 -Height 16 -SelectedIndex 0 -CreateState $dashboardCreate
     Check 'E5 compact create frame height' (([regex]::Split($dashboardCompactCreateFrame, '\r?\n')).Count -eq 16)
     $customIdentityIndex = [array]::IndexOf(@($dashboardCreate.Identities | ForEach-Object Id), 'custom')
@@ -269,12 +301,35 @@ try {
             $missingProjectRejected = $true
         }
         Check 'E6 missing selection is not recreated' ($missingProjectRejected -and -not (Test-Path -LiteralPath (Join-Path $Projects 'missing-dashboard-project')))
+
+        function Open-FromDashboard([string]$Project) {
+            $request = script:Start-LnchDashboardProjectProcess -Root $Projects -Name $Project -Existing
+            if (-not $request.Process.WaitForExit(30000)) { Stop-LnchProcessTree $request.Process.Id; return 'hung' }
+            script:Receive-LnchDashboardProjectResult -Request $request
+        }
+        New-Item -ItemType Directory -Path (Join-Path $Projects 'no-repository') -Force | Out-Null
+        $message = Open-FromDashboard 'no-repository'
+        $noRepositoryName = [string](& git -C (Join-Path $Projects 'no-repository') config --local --get user.name)
+        Check 'E6 folder without a repository opens without a prompt' ($message -eq 'Opened no-repository in a new tab.' -and $noRepositoryName -eq 'Lnch Test')
+        $dashboardConfig.terminal.readinessTimeoutMs = 300
+        $dashboardConfig | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $dashboardConfigPath -Encoding utf8
+        Check 'E6 tab in which nothing starts is not reported as opened' ((Open-FromDashboard 'alpha') -match '^Could not start alpha: .*nothing has started in it yet')
+        $dashboardPath = $env:PATH
+        try {
+            $env:PATH = "$(Write-Stub wt "echo no window for you`r`nexit /b 5");$env:PATH"
+            Check 'E6 refused tab reports the reason' ((Open-FromDashboard 'alpha') -match '^Could not start alpha: .*exited with 5: no window for you')
+        } finally { $env:PATH = $dashboardPath }
     } finally {
         Set-Content -LiteralPath $dashboardConfigPath -Value $dashboardSavedConfig -Encoding utf8
     }
 
-    $topJson = ((& $__lnchFn -Top -Json) -join [Environment]::NewLine) | ConvertFrom-Json
+    $topText = (& $__lnchFn -Top -Json) -join [Environment]::NewLine
+    $topJson = $topText | ConvertFrom-Json
     Check 'E5 top JSON' ($topJson.Schema -eq 1 -and @($topJson.Projects | Where-Object Name -eq 'usage-fixture').Count -eq 1)
+    $timestamps = [regex]::Matches($topText, '"UpdatedAt":\s*"([^"]*)"')
+    Check 'E5 JSON timestamps are UTC' ($timestamps.Count -ge 3 -and @($timestamps | Where-Object { $_.Groups[1].Value -notmatch '^\d{4}-\d\d-\d\dT.*Z$' }).Count -eq 0)
+    $paint = script:ConvertTo-LnchDashboardPaint -Frame "one$([Environment]::NewLine)$([Environment]::NewLine)three"
+    Check 'E5 every line erases the previous frame' ([regex]::Matches($paint, '\e\[K').Count -eq 3)
     $longTopPath = Join-Path $Projects '--top'
     $longTopJson = ((& $__lnchFn --top --json) -join [Environment]::NewLine) | ConvertFrom-Json
     Check 'E5 direct GNU top' ($longTopJson.Schema -eq 1 -and -not (Test-Path -LiteralPath $longTopPath))
@@ -401,10 +456,39 @@ try {
     $out = & $__lnchFn zeta3 build a castle -Here
     Check 'L default claude' (($out -join ' ') -match '\[claude-stub\] args="build a castle"')
 
+    & $__lnchFn -SetDefaultAgent antigravity
+    $out = & $__lnchFn agy-demo :plan :model 'test model' review this project -Here
+    Check 'L Antigravity default starts an interactive prompt' ($out -contains '[agy-stub] args=--mode plan --model "test model" -i "review this project"')
+    Check 'L remembers the agent name, not its executable' ((Meta 'agy-demo' | ConvertFrom-Json).agent -eq 'antigravity')
+    $out = & $__lnchFn agy-demo :edits check changes -Here
+    Check 'L Antigravity resumes with a follow-up prompt' ($out -contains '[agy-stub] args=--continue --mode accept-edits -i "check changes"')
+    $out = & $__lnchFn agy-demo -Here
+    Check 'L Antigravity resumes without an empty prompt flag' ($out -contains '[agy-stub] args=--continue')
+
     Write-Host '=== M: cleared default -> agent picker over installed agents ==='
     & $__lnchFn -SetDefaultAgent ''
     $out = & $__lnchFn eta x -Here
-    Check 'M picker aider' (($out -join ' ') -match '\[aider-stub\] args=x')
+    Check 'M picker aider' (Ran $out '[aider-stub] args=--message x')
+
+    Write-Host '=== M2: default agent and a damaged config ==='
+    $configPath = Join-Path $env:LNCH_CONFIG_DIR 'config.json'
+    $savedConfig = Get-Content -LiteralPath $configPath -Raw
+    try {
+        & $__lnchFn -SetDefaultAgent CLAUDE
+        Check 'M2 agent name is normalized' ((Get-LnchDefaultAgent) -ceq 'claude')
+        $rejected = $false
+        try { & $__lnchFn -SetDefaultAgent clodde } catch { $rejected = $true }
+        Check 'M2 unknown default agent rejected' ($rejected -and (Get-LnchDefaultAgent) -eq 'claude')
+        & $__lnchFn --default-agent none
+        Check 'M2 none clears the default' ($null -eq (Get-LnchDefaultAgent) -and (Get-LnchUserConfig).gitIdentity.name -eq 'Lnch Test')
+        $damaged = '{ "gitIdentity": {"name":"Lnch Test","email":"lnch-test@example.invalid"}, "postCreate": ["npm init -y" }'
+        Set-Content -LiteralPath $configPath -Value $damaged -Encoding ascii
+        $rejected = $false
+        try { & $__lnchFn -SetDefaultAgent claude } catch { $rejected = $true }
+        Check 'M2 damaged config is not overwritten' ($rejected -and (Get-Content -LiteralPath $configPath -Raw).Trim() -eq $damaged)
+        $warnings = @(& { $null = Get-LnchUserConfig; $null = Get-LnchUserConfig } 3>&1)
+        Check 'M2 damaged config warns once' ($warnings.Count -eq 1 -and "$warnings" -match 'config\.json is not valid JSON')
+    } finally { Set-Content -LiteralPath $configPath -Value $savedConfig -Encoding utf8 }
 
     Write-Host '=== N: doctor audit incl capability matrix ==='
     $env:LNCH_INSTALL_DIR = $LnchDir
@@ -413,12 +497,16 @@ try {
     $out = & powershell.exe -NoProfile -Command '. "$env:LNCH_INSTALL_DIR\Lnch.ps1"; lnch -Doctor' 2>&1
     $j = $out -join ' '
     Check 'N doctor runs'  ($j -match 'lnch doctor')
+    Check 'N doctor detects the Antigravity CLI' ($j -match '\[ok\]\s+antigravity\s+yes')
     Check 'N git ok'       ($j -match '\[ok\] git')
     Check 'N cap matrix'   ($j -match 'resume-pick')
     Check 'N hooks line'   ($j -match 'post-create hooks configured')
     Check 'N secondary root' ($j -match [regex]::Escape("secondary projects root $SecondaryProjects"))
     Check 'N doctor preserves existing files' ((Test-Path -LiteralPath $doctorSentinel) -and (Get-Content -LiteralPath $doctorSentinel -Raw).Trim() -eq 'user-owned data')
     Check 'N doctor removes only its own probe' (@(Get-ChildItem -LiteralPath $Projects -Filter '.lnch-doctor-*.tmp' -Force).Count -eq 0)
+    $env:LNCH_PROJECTS_DIR = Join-Path $TestRoot 'not yet\projects'
+    try { $out = & $__lnchFn -Doctor 6>&1 } finally { $env:LNCH_PROJECTS_DIR = $Projects }
+    Check 'N doctor accepts a root that does not exist yet' (($out -join ' ') -match '\[ok\] projects root .*not yet\\projects \(writable=True, created on first use\)' -and -not (Test-Path -LiteralPath (Join-Path $TestRoot 'not yet')))
 
     Write-Host '=== O: entry.ps1 --agent passthrough ==='
     $entry = Join-Path $LnchDir 'entry.ps1'
@@ -442,6 +530,10 @@ try {
     Check 'P explicit resume is not duplicated' (@($out | Where-Object { $_.Trim() -eq '[omp-stub] args=-c' }).Count -eq 1)
     $out = & $__lnchFn alpha :resume :pick -Here
     Check 'P picker takes precedence over explicit resume' (@($out | Where-Object { $_.Trim() -eq '[omp-stub] args=-r' }).Count -eq 1)
+    $out = & $__lnchFn alpha :pick add tests -Here 3>&1
+    Check 'P picker is not given the prompt' ((Ran $out '[omp-stub] args=-r') -and ($out -join ' ') -match "dropping prompt \('add tests'\)")
+    $out = & $__lnchFn agy-demo :pick -Here 3>&1
+    Check 'P agent without a picker resumes' ((Ran $out '[agy-stub] args=--continue') -and ($out -join ' ') -match 'does not support :pick')
 
     Write-Host '=== P1: supported approval modes reach the agent ==='
     $out = & $__lnchFn beta :plan sketch design -Here
@@ -467,7 +559,28 @@ try {
 '@ | Set-Content -LiteralPath $registryPath -Encoding utf8
     $reg = Get-LnchAgentRegistry
     Check 'S legacy mapped' ($reg['aider'].Caps['resume'].Args.Count -eq 2 -and $reg['aider'].TakesPromptOnResume -eq $false)
+    '{ "qwen": null, "claude": { "caps": { "mode:yolo": { "args": ["--mine"] }, "mode:edits": null } }, "codex": { "caps": {} } }' | Set-Content -LiteralPath $registryPath -Encoding utf8
+    $reg = Get-LnchAgentRegistry
+    Check 'S omitted capabilities keep their built-in mapping' ($reg.claude.Caps['mode:yolo'].Args[0] -eq '--mine' -and $reg.claude.Caps['model'] -and $reg.claude.Caps['resume'].NeedsSession -and $reg.codex.Caps['resume'].Args[0] -eq 'resume')
+    Check 'S null removes a capability' (-not $reg.claude.Caps.ContainsKey('mode:edits'))
 
+    Write-Host '=== S1: prompts reach agents that read bare words as paths ==='
+    Remove-Item -LiteralPath $registryPath
+    $savedProfiles = $script:AgentProfiles
+    $savedPath = $env:PATH
+    try {
+        $script:AgentProfiles = Get-LnchAgentRegistry
+        $env:PATH = "$(Write-Stub opencode 'echo [opencode-stub] args=%*');$env:PATH"
+        $out = & $__lnchFn aider-app fix the parser -Agent aider -Here
+        Check 'S1 aider message' (Ran $out '[aider-stub] args=--message "fix the parser"')
+        $out = & $__lnchFn aider-app -Agent aider -Here
+        Check 'S1 aider restores its history' (Ran $out '[aider-stub] args=--restore-chat-history')
+        $out = & $__lnchFn open-app fix the parser -Agent opencode -Here
+        Check 'S1 OpenCode prompt' (Ran $out '[opencode-stub] args=--prompt "fix the parser"')
+    } finally {
+        $script:AgentProfiles = $savedProfiles
+        $env:PATH = $savedPath
+    }
 
     Write-Host '=== S2: legacy project metadata migrates to .lnch.json ==='
     $legacyDir = Join-Path $Projects 'legacy-meta'
@@ -484,6 +597,73 @@ try {
     $out = & $__lnchFn wabbit build it -Here 2>&1
     Check 'T hook ran'     (Test-Path (Join-Path $Projects 'wabbit\hooked.txt'))
     Check 'T hook prompt'  (($out -join ' ') -match 'args="build it"')
+    '{ "defaultAgent": "omp", "gitIdentity": { "name": "Lnch Test", "email": "lnch-test@example.invalid" }, "postCreate": ["cmd /d /c exit 3"], "terminal": { "readinessTimeoutMs": 0 } }' |
+        Set-Content -LiteralPath (Join-Path $env:LNCH_CONFIG_DIR 'config.json') -Encoding utf8
+    $out = & $__lnchFn hook-fails -Here 3>&1
+    Check 'T failed hook is reported and does not block' (($out -join ' ') -match 'hook failed with exit code 3' -and (Ran $out '[omp-stub] args='))
+    '{ "defaultAgent": "omp", "gitIdentity": { "name": "Lnch Test", "email": "lnch-test@example.invalid" }, "postCreate": ["Set-Content hooked.txt -Value hooked"], "terminal": { "readinessTimeoutMs": 0 } }' |
+        Set-Content -LiteralPath (Join-Path $env:LNCH_CONFIG_DIR 'config.json') -Encoding utf8
+
+    Write-Host '=== T1: command-line mistakes create and launch nothing ==='
+    foreach ($mistake in @(
+        @('--halp'), @('typo', '--yollo'), @('typo', '--agnet=claude', 'hi'), @('typo', '--here=yes'),
+        @('typo', 'add', 'a', '--version', 'flag'), @('typo', 'hi', '--agent', 'clade'),
+        @('typo', 'hi', '--terminal', 'tabs'), @('typo', 'hi', '--tab-color', 'red')
+    )) {
+        $rejected = $false
+        $out = @()
+        try { $out = @(& $__lnchFn @mistake) } catch { $rejected = $true }
+        Check "T1 rejects $($mistake -join ' ')" ($rejected -and "$out" -notmatch 'stub' -and -not (Test-Path -LiteralPath (Join-Path $Projects $mistake[0])))
+    }
+    Check 'T1 help lists the verbs' ((& $__lnchFn --help) -join ' ' -match '(?s)lnch <name>.*:new' -and -not (Test-Path -LiteralPath (Join-Path $Projects '--help')))
+    $out = & $__lnchFn equals --agent=claude build it -Here
+    Check 'T1 option with equals sign' (Ran $out '[claude-stub] args="build it"')
+    $out = & $__lnchFn quoted 'add a --version flag' -Here
+    Check 'T1 quoted prompt may contain options' (Ran $out '[omp-stub] args="add a --version flag"')
+    $out = & $__lnchFn commas add red,green,blue buttons 1.10 -Here
+    Check 'T1 unquoted commas and numbers survive' (Ran $out '[omp-stub] args="add red,green,blue buttons 1.10"')
+
+    Write-Host '=== T2: completion, refused tabs, and surrounding repositories ==='
+    New-Item -ItemType Directory -Path (Join-Path $Projects "My Project's") -Force | Out-Null
+    foreach ($typed in @('lnch My', "lnch 'My")) {
+        $completions = @((TabExpansion2 $typed $typed.Length).CompletionMatches)
+        Check "T2 completing $typed quotes the name" ($completions.Count -eq 1 -and $completions[0].CompletionText -eq "'My Project''s'")
+    }
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$(Write-Stub wt 'exit /b 1');$env:PATH"
+        $out = & $__lnchFn refused hello -TerminalMode tab 3>&1
+        Check 'T2 refused tab falls back inline' (Ran $out '[omp-stub] args=hello')
+    } finally { $env:PATH = $savedPath }
+    $monorepo = Join-Path $TestRoot 'monorepo'
+    New-Item -ItemType Directory -Path (Join-Path $monorepo 'package'), (Join-Path $monorepo 'scratch') -Force | Out-Null
+    & git -C $monorepo init --quiet
+    Set-Content -LiteralPath (Join-Path $monorepo '.gitignore') -Value 'scratch/' -Encoding ascii
+    $null = & $__lnchFn package -ResolvedRoot $monorepo -Here
+    $null = & $__lnchFn scratch -ResolvedRoot $monorepo -Here
+    Check 'T2 folder of a surrounding repository gets no repository' (-not (Test-Path -LiteralPath (Join-Path $monorepo 'package\.git')))
+    Check 'T2 folder ignored by it still does' (Test-Path -LiteralPath (Join-Path $monorepo 'scratch\.git'))
+
+    Write-Host '=== T3: files without a byte order mark are UTF-8 ==='
+    $configPath = Join-Path $env:LNCH_CONFIG_DIR 'config.json'
+    $savedConfig = Get-Content -LiteralPath $configPath -Raw
+    $savedGitConfig = $env:GIT_CONFIG_GLOBAL
+    try {
+        [IO.File]::WriteAllText($configPath, "{ `"defaultAgent`": `"omp`", `"gitIdentity`": { `"name`": `"$omega`", `"email`": `"o@example.invalid`" } }", $utf8)
+        $env:GIT_CONFIG_GLOBAL = Join-Path $TestRoot 'gitconfig'
+        [IO.File]::WriteAllText($env:GIT_CONFIG_GLOBAL, "[user]`n`tname = global $omega`n`temail = g@example.invalid`n", $utf8)
+        $identities = @(Get-LnchGitIdentityCandidates)
+        Check 'T3 configured Git name' (@($identities | Where-Object { $_.Id -eq 'configured' -and $_.Name -ceq $omega }).Count -eq 1)
+        Check 'T3 global Git name' (@($identities | Where-Object { $_.Id -eq 'git-global' -and $_.Name -ceq "global $omega" }).Count -eq 1)
+        New-Item -ItemType Directory -Path (Join-Path $Projects 'encoded\.git') -Force | Out-Null
+        $encodedMeta = Join-Path $Projects 'encoded\.lnch.json'
+        [IO.File]::WriteAllText($encodedMeta, "{ `"agent`": `"omp`", `"intent`": `"$omega`" }", $utf8)
+        $null = & $__lnchFn encoded -Here
+        Check 'T3 project text' (([IO.File]::ReadAllText($encodedMeta) | ConvertFrom-Json).intent -ceq $omega)
+    } finally {
+        $env:GIT_CONFIG_GLOBAL = $savedGitConfig
+        Set-Content -LiteralPath $configPath -Value $savedConfig -Encoding utf8
+    }
 
     Write-Host '=== U: dynamic current-dir root + explicit override ==='
     $originalLocation = Get-Location
@@ -510,6 +690,18 @@ try {
         Set-Location -LiteralPath $originalLocation
         if ($originalRoot) { $env:LNCH_PROJECTS_DIR = $originalRoot }
         else { Remove-Item Env:LNCH_PROJECTS_DIR -ErrorAction SilentlyContinue }
+    }
+
+    $share = '\\localhost\' + $TestRoot.Substring(0, 1) + '$' + $TestRoot.Substring(2)
+    if (Test-Path -LiteralPath $share) {
+        try {
+            Set-Location -LiteralPath (Join-Path $share 'caller')
+            Remove-Item Env:LNCH_PROJECTS_DIR -ErrorAction SilentlyContinue
+            Check 'U network path is a usable root' ((Get-LnchProjectsRoot) -eq (Join-Path $share 'caller\projects'))
+        } finally {
+            Set-Location -LiteralPath $originalLocation
+            if ($originalRoot) { $env:LNCH_PROJECTS_DIR = $originalRoot }
+        }
     }
 
     Write-Host '=== U2: dynamic root survives new-tab handoff ==='
@@ -563,6 +755,11 @@ try {
         $sharedProject = Join-Path $projectRoot 'shared-omp-claude'
         $codexProject = Join-Path $projectRoot 'codex-project'
         $geminiProject = Join-Path $projectRoot 'gemini-project'
+        $agyProject = Join-Path $projectRoot 'antigravity-project'
+        $agyStore = Join-Path $discoveryHome '.gemini\antigravity-cli'
+        $agyId = '10101010-1234-4567-89ab-000000000001'
+        $unmappedId = '10101010-1234-4567-89ab-000000000002'
+        $agyLogs = Join-Path $agyStore "brain\$agyId\.system_generated\logs"
         $aiderProject = Join-Path $projectRoot 'aider-project'
         $openProject = Join-Path $projectRoot 'opencode-project'
         $qwenProject = Join-Path $projectRoot 'qwen-project'
@@ -571,11 +768,28 @@ try {
             $discoveryHome, $ompStore, $claudeStore, $codexStore, (Join-Path $geminiBase '.gemini'),
             $openConfig, (Join-Path $xdgData 'opencode'), (Join-Path $xdgCache 'opencode'),
             (Join-Path $xdgState 'opencode'), $qwenStore, $qwenRuntime,
+            $agyProject, $agyLogs, (Join-Path $agyStore 'cache'), (Join-Path $agyStore 'conversations'),
             $sharedProject, $codexProject, $geminiProject, $aiderProject, $openProject, $qwenProject
         )) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
         }
         Set-Content -LiteralPath $openConfigFile -Value '{}'
+
+        $index = @{}
+        $index[$agyProject] = $agyId
+        $index[$geminiProject] = '10101010-1234-4567-89ab-000000000003' # deleted conversation
+        $index[$aiderProject] = '..\outside-the-store'
+        $index | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $agyStore 'cache\last_conversations.json')
+        foreach ($filename in @("$agyId.db", "$agyId.pb", "$unmappedId.pb")) {
+            New-Item -ItemType File -Path (Join-Path $agyStore "conversations\$filename") | Out-Null
+        }
+        @(
+            '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-08-26T00:00:00Z","content":"<USER_REQUEST>\nReview the parser\n</USER_REQUEST>\n<ADDITIONAL_METADATA>generated</ADDITIONAL_METADATA>"}'
+            '{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Checking it.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git status\"","WaitMsBeforeAsync":"5000"}}]}'
+            '{"step_index":2,"source":"MODEL","type":"RUN_COMMAND","content":"clean tree"}'
+            '{"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","content":"summary"}'
+            '{"step_index":4,"type":"FUTURE_STEP"}'
+        ) | Set-Content -LiteralPath (Join-Path $agyLogs 'transcript.jsonl') -Encoding utf8
 
         $ompBucket = Join-Path $ompStore 'sessions\-fixture-shared-'
         New-Item -ItemType Directory -Force -Path $ompBucket | Out-Null
@@ -593,6 +807,14 @@ try {
             (@{ type = 'user'; uuid = 'claude-user'; sessionId = 'claude-fixture'; cwd = $sharedProject; timestamp = '2026-08-26T00:01:00Z'; message = @{ role = 'user'; content = 'claude fixture prompt' } } | ConvertTo-Json -Depth 6 -Compress),
             (@{ type = 'assistant'; uuid = 'claude-assistant'; parentUuid = 'claude-user'; sessionId = 'claude-fixture'; cwd = $sharedProject; timestamp = '2026-08-26T00:01:01Z'; message = @{ role = 'assistant'; model = 'claude-fixture-model'; content = @(@{ type = 'text'; text = 'claude fixture answer' }) } } | ConvertTo-Json -Depth 8 -Compress)
         ) | Set-Content -LiteralPath (Join-Path $claudeProjectStore 'claude-fixture.jsonl') -Encoding utf8
+
+        # Keys that differ only by case are valid JSON that PowerShell cannot load.
+        @(
+            (@{ type = 'user'; uuid = 'odd-user'; sessionId = 'claude-odd'; cwd = (Join-Path $projectRoot 'odd'); message = @{ role = 'user'; content = 'odd' } } | ConvertTo-Json -Depth 6 -Compress),
+            '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"edit","input":{"path":"a","Path":"b"}}]}}'
+        ) | Set-Content -LiteralPath (Join-Path $claudeProjectStore 'claude-odd.jsonl') -Encoding utf8
+        New-Item -ItemType Directory -Path (Join-Path $ompStore 'terminal-sessions') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $ompStore 'terminal-sessions\wt-closed') -Value @($sharedProject, (Join-Path $ompBucket 'fixture.jsonl'))
 
         $codexSessionStore = Join-Path $codexStore 'sessions\2026\08\26'
         New-Item -ItemType Directory -Force -Path $codexSessionStore | Out-Null
@@ -665,8 +887,7 @@ try {
         [Environment]::SetEnvironmentVariable('LNCH_DISCOVERY_HOME', $discoveryHome, 'Process')
 
         $inventory = @(Get-LnchAgentDatastores)
-        Check 'V seven agents' ($inventory.Count -eq 7)
-        Check 'V exact builtins' ((@($inventory.Agent | Sort-Object) -join ',') -eq 'aider,claude,codex,gemini,omp,opencode,qwen')
+        Check 'V exact builtins' ((@($inventory.Agent | Sort-Object) -join ',') -eq 'aider,antigravity,claude,codex,gemini,omp,opencode,qwen')
 
         $ompInventory = $inventory | Where-Object Agent -eq 'omp'
         $claudeInventory = $inventory | Where-Object Agent -eq 'claude'
@@ -679,6 +900,8 @@ try {
         Check 'V claude env root' (@($claudeInventory.Datastores | Where-Object { $_.Source -eq 'CLAUDE_CONFIG_DIR' -and $_.Path -eq $claudeStore -and $_.Readable }).Count -eq 1)
         Check 'V codex env root' (@($codexInventory.Datastores | Where-Object { $_.Source -eq 'CODEX_HOME' -and $_.Path -eq $codexStore -and $_.Readable }).Count -eq 1)
         Check 'V gemini env root' (@($geminiInventory.Datastores | Where-Object { $_.Source -eq 'GEMINI_CLI_HOME' -and $_.Path -eq (Join-Path $geminiBase '.gemini') -and $_.Readable }).Count -eq 1)
+        $agyInventory = $inventory | Where-Object Agent -eq 'antigravity'
+        Check 'V Antigravity uses its CLI store and PATH executable' ($agyInventory.Status -eq 'ready' -and $agyInventory.Executable -eq (Join-Path $StubBin 'agy.cmd') -and $agyInventory.Datastores[0].Path -eq $agyStore)
         Check 'V opencode data root' (@($openInventory.Datastores | Where-Object { $_.Source -eq 'XDG_DATA_HOME' -and $_.Path -eq (Join-Path $xdgData 'opencode') -and $_.Readable }).Count -eq 1)
         Check 'V opencode config file' (@($openInventory.Datastores | Where-Object { $_.Source -eq 'OPENCODE_CONFIG' -and $_.Path -eq $openConfigFile -and $_.PathType -eq 'file' }).Count -eq 1)
         Check 'V qwen split roots' (
@@ -688,7 +911,7 @@ try {
 
         $projectInventory = Get-LnchProjectInventory
         Check 'V project schema' ($projectInventory.Schema -eq 2)
-        Check 'V unified fixture count' (@($projectInventory.Projects | Where-Object { $_.Path -in @($sharedProject, $codexProject, $geminiProject, $aiderProject, $openProject, $qwenProject) }).Count -eq 6)
+        Check 'V unified fixture count' (@($projectInventory.Projects | Where-Object { $_.Path -in @($sharedProject, $codexProject, $geminiProject, $agyProject, $aiderProject, $openProject, $qwenProject) }).Count -eq 7)
         $sharedWorkspace = $projectInventory.Projects | Where-Object Path -eq $sharedProject | Select-Object -First 1
         Check 'V shared reconciliation' ($sharedWorkspace -and @($sharedWorkspace.Agents | Where-Object { $_ -in @('omp', 'claude') }).Count -eq 2)
         Check 'V codex project' (@(($projectInventory.Agents | Where-Object Agent -eq 'codex').Projects | Where-Object Path -eq $codexProject).Count -eq 1)
@@ -699,11 +922,23 @@ try {
         Check 'V opencode project' (@(($projectInventory.Agents | Where-Object Agent -eq 'opencode').Projects | Where-Object Path -eq $openProject).Count -eq 1)
         Check 'V qwen project' (@((Get-LnchAgentProjects -Agent qwen) | Where-Object Path -eq $qwenProject).Count -eq 1)
 
+        $agyProjects = @($projectInventory.Agents | Where-Object Agent -eq antigravity)[0]
+        Check 'V Antigravity never claims stale or unrelated workspaces' (@($agyProjects.Projects | Where-Object Path).Count -eq 1 -and @($agyProjects.Projects | Where-Object Path -eq $agyProject)[0].SessionCount -eq 1 -and $agyProjects.ProjectDiscovery -eq 'partial')
+
         $sessionInventory = Get-LnchSessionInventory
-        $fixtureSessions = @($sessionInventory.Sessions | Where-Object { $_.ProjectPath -in @($sharedProject, $codexProject, $geminiProject, $aiderProject, $openProject, $qwenProject) })
+        $fixtureSessions = @($sessionInventory.Sessions | Where-Object { $_.ProjectPath -in @($sharedProject, $codexProject, $geminiProject, $agyProject, $aiderProject, $openProject, $qwenProject) })
         Check 'V session schema' ($sessionInventory.Schema -eq 1)
-        Check 'V seven agent sessions' (@($fixtureSessions.Agent | Sort-Object -Unique).Count -eq 7)
-        Check 'V session project IDs' (@($fixtureSessions | Where-Object { $_.ProjectId -like 'workspace:*' }).Count -eq 7)
+        Check 'V eight agent sessions' (@($fixtureSessions.Agent | Sort-Object -Unique).Count -eq 8)
+        Check 'V session project IDs' (@($fixtureSessions | Where-Object { $_.ProjectId -like 'workspace:*' }).Count -eq 8)
+        $agySessions = @($sessionInventory.Sessions | Where-Object Agent -eq antigravity)
+        $mapped = $agySessions | Where-Object NativeId -eq $agyId
+        $unmapped = $agySessions | Where-Object NativeId -eq $unmappedId
+        Check 'V Antigravity resume and title from local evidence' ($agySessions.Count -eq 2 -and $mapped.ProjectPath -eq $agyProject -and $mapped.Title -eq 'Review the parser' -and $mapped.ResumeCommand -eq "agy --conversation $agyId")
+        Check 'V Antigravity database-only conversation remains visible without a transcript or guessed workspace' ($unmapped -and -not $unmapped.ProjectPath -and -not $unmapped.TranscriptAvailable -and $unmapped.Confidence -eq 'unresolved')
+        $trajectory = Get-LnchSessionTranscript -Reference "antigravity:$agyId"
+        $tool = $trajectory.Events | Where-Object Kind -eq 'tool-call'
+        Check 'V Antigravity preserves messages, native tool arguments and results' ($trajectory.Stats.Messages -eq 2 -and $tool.ToolName -eq 'run_command' -and $tool.Arguments.CommandLine -eq 'git status' -and $tool.Arguments.WaitMsBeforeAsync -eq 5000 -and ($trajectory.Events | Where-Object Kind -eq 'tool-result').Result -eq 'clean tree')
+        Check 'V Antigravity records checkpoints and unsupported steps' (($trajectory.Events | Where-Object Kind -eq 'compaction').Text -eq 'summary' -and $trajectory.Losses.Code -contains 'unsupported-record:FUTURE_STEP')
         $codexAllSessions = Get-LnchSessionInventory -Agent codex -IncludeChildren -Refresh
         $codexFixtureSessions = @($codexAllSessions.Sessions | Where-Object ProjectPath -eq $codexProject)
         $codexRootSession = $codexFixtureSessions | Where-Object NativeId -eq 'codex-fixture' | Select-Object -First 1
@@ -714,11 +949,14 @@ try {
         $codexChildTranscript = Get-LnchSessionTranscript -Reference 'codex:codex-child-fixture'
         Check 'V codex child transcript' ($codexChildTranscript.Stats.Messages -eq 1)
 
-        foreach ($fixtureAgent in @('omp', 'claude', 'codex', 'gemini', 'aider', 'opencode', 'qwen')) {
+        foreach ($fixtureAgent in @('omp', 'claude', 'codex', 'gemini', 'antigravity', 'aider', 'opencode', 'qwen')) {
             $fixtureSession = $fixtureSessions | Where-Object Agent -eq $fixtureAgent | Select-Object -First 1
             $transcript = if ($fixtureSession) { Get-LnchSessionTranscript -Reference $fixtureSession.Ref } else { $null }
             Check \"V $fixtureAgent transcript\" ($transcript -and $transcript.Schema -eq 1 -and @($transcript.Events).Count -gt 0)
         }
+        $oddTranscript = Get-LnchSessionTranscript -Reference 'claude:claude-odd'
+        Check 'V unreadable record is counted' ($oddTranscript.Stats.Messages -eq 1 -and @($oddTranscript.Losses | Where-Object { $_.Code -eq 'unparsed-record' -and $_.Count -eq 1 }).Count -eq 1)
+        Check 'V omp does not claim a session is open' ($null -eq ($fixtureSessions | Where-Object Agent -eq 'omp').Active)
         $ompTranscript = Get-LnchSessionTranscript -Reference 'omp:omp-fixture'
         Check 'V omp tools normalized' ($ompTranscript.Stats.ToolCalls -eq 1 -and $ompTranscript.Stats.ToolResults -eq 1)
         $codexTranscript = Get-LnchSessionTranscript -Reference 'codex:codex-fixture'
@@ -727,7 +965,7 @@ try {
         $sessionJsonOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $LnchDir 'entry.ps1') --sessions --json 2>&1
         $sessionJson = $null
         try { $sessionJson = (($sessionJsonOutput | ForEach-Object { [string]$_ }) -join [Environment]::NewLine) | ConvertFrom-Json } catch { }
-        Check 'V entry session JSON' ($sessionJson -and $sessionJson.Schema -eq 1 -and @($sessionJson.Sessions).Count -ge 7)
+        Check 'V entry session JSON' ($sessionJson -and $sessionJson.Schema -eq 1 -and @($sessionJson.Sessions | Where-Object Agent -eq antigravity).Count -eq 2)
         $childSessionJsonOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $LnchDir 'entry.ps1') --sessions --agent codex --include-children --json 2>&1
         $childSessionJson = $null
         try { $childSessionJson = (($childSessionJsonOutput | ForEach-Object { [string]$_ }) -join [Environment]::NewLine) | ConvertFrom-Json } catch { }
@@ -741,8 +979,8 @@ try {
         $jsonDocument = $null
         try { $jsonDocument = (($jsonOutput | ForEach-Object { [string]$_ }) -join [Environment]::NewLine) | ConvertFrom-Json } catch { }
         Check 'V entry JSON schema' ($jsonDocument -and $jsonDocument.Schema -eq 2)
-        Check 'V entry JSON agents' ($jsonDocument -and @($jsonDocument.Agents).Count -eq 7)
-        Check 'V entry JSON projects' ($jsonDocument -and @($jsonDocument.Projects).Count -ge 6)
+        Check 'V entry JSON agents' ($jsonDocument -and @($jsonDocument.Agents).Count -eq 8)
+        Check 'V entry JSON projects' ($jsonDocument -and @($jsonDocument.Projects).Count -ge 7)
 
         Write-Host '=== V2: discovery and session cache follow configured roots ==='
         $rootConfigPath = Join-Path $env:LNCH_CONFIG_DIR 'config.json'

@@ -1,4 +1,4 @@
-# Read-only datastore discovery for the seven built-in lnch agents.
+# Read-only datastore and executable discovery for built-in lnch agents.
 
 function script:Get-LnchDiscoveryHome {
     $homePath = $env:LNCH_DISCOVERY_HOME
@@ -17,7 +17,7 @@ function script:Resolve-LnchDatastorePath {
     if ($value -eq '~') { $value = $homePath }
     elseif ($value -match '^~[\\/]') { $value = Join-Path $homePath $value.Substring(2) }
     if (-not [System.IO.Path]::IsPathRooted($value)) {
-        $origin = if ($Base) { $Base } else { (Get-Location).Path }
+        $origin = if ($Base) { $Base } else { (Get-Location -PSProvider FileSystem).ProviderPath }
         $value = Join-Path $origin $value
     }
     try { [System.IO.Path]::GetFullPath($value) } catch { $value }
@@ -137,6 +137,9 @@ function script:Get-LnchAgentDatastoreCandidates {
             Add-LnchDatastore $stores 'user-home' 'config-sessions-memory-auth' $root $(if ($env:GEMINI_CLI_HOME) { 'GEMINI_CLI_HOME' } else { 'default' })
             Add-LnchDefaultStoreWhenDistinct $stores 'user-home' 'config-sessions-memory-auth' $defaultRoot $root
         }
+        'antigravity' {
+            Add-LnchDatastore $stores 'user-home' 'conversations-and-workspace-cache' (Join-Path $homePath '.gemini\antigravity-cli') 'default'
+        }
         'aider' {
             Add-LnchDatastore $stores 'user-state' 'analytics-only' (Join-Path $homePath '.aider') 'default'
             Add-LnchDatastore $stores 'user-config' 'layered-config-possibly-secrets' (Join-Path $homePath '.aider.conf.yml') 'default'
@@ -170,6 +173,22 @@ function script:Get-LnchAgentDatastoreCandidates {
     return $stores.ToArray()
 }
 
+function script:Get-LnchAgentApplication {
+    param([string]$Agent, [switch]$Required)
+    $name = $script:AgentProfiles[$Agent].Command
+    if (-not $name) { $name = $Agent }
+    $app = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $app -and $Agent -eq 'antigravity' -and $env:LOCALAPPDATA) {
+        # Google's Windows installer updates user PATH, not already-open shells.
+        $standard = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+        if ([IO.File]::Exists($standard)) { $app = Get-Command $standard -CommandType Application }
+    }
+    if (-not $app -and $Required) {
+        throw [System.Management.Automation.CommandNotFoundException]::new("Cannot launch ${Agent}: '$name' was not found. Install the CLI and make it available on PATH.")
+    }
+    $app
+}
+
 function script:Get-LnchAgentVersion {
     param([System.Management.Automation.ApplicationInfo]$Command)
     if (-not $Command) { return $null }
@@ -187,9 +206,9 @@ function script:Get-LnchAgentVersion {
 
 function global:Get-LnchAgentDatastores {
     [CmdletBinding()]
-    param()
+    param([switch]$SkipVersion)
     foreach ($agent in $script:BuiltInAgentNames) {
-        $command = @(Get-Command $agent -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
+        $command = Get-LnchAgentApplication $agent
         $stores = @(Get-LnchAgentDatastoreCandidates -Agent $agent)
         $found = @($stores | Where-Object { $_.Exists }).Count -gt 0
         $readable = @($stores | Where-Object { $_.Readable }).Count -gt 0
@@ -203,7 +222,7 @@ function global:Get-LnchAgentDatastores {
             Agent      = $agent
             Installed  = [bool]$command
             Executable = if ($command) { $command.Source } else { $null }
-            Version    = Get-LnchAgentVersion $command
+            Version    = if ($SkipVersion) { $null } else { Get-LnchAgentVersion $command }
             Status     = $status
             Discovery  = if ($agent -eq 'aider') { 'partial' } else { 'complete' }
             Datastores = @($stores)

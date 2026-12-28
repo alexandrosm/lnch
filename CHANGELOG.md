@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Fixed data loss from the cmd.exe hook, present since v0.2.0.** When another program ran `cmd /c "A && B"`, the hook ran `B` an extra time first, even if `A` was going to fail; a command like `findstr x f > t && move t f` could empty `f`. Run `install-cmd.ps1` again to repair an existing hook; otherwise the second agent launch after updating repairs it.
+- Claude and Gemini no longer fail on folders they have no session for, including a retry after a failed first launch. Added `:new` to start a fresh session in any project.
+- Opening a folder without a Git repository from the dashboard no longer hangs on a hidden prompt. The dashboard now reports why a launch failed, says when a tab opened but nothing started in it, and clears rows of removed projects.
+- Creating a project from the dashboard works with a detected Git identity; before, `Enter` did nothing unless the custom identity was selected. Box corners, status marks and non-Latin project names are drawn correctly.
+- Unknown options are now errors instead of becoming the project name or prompt, `--option=value` works, and `lnch --help` prints help. Commands such as `--version` inside an unquoted prompt are refused with a hint to quote it.
+- A wrong agent or terminal setting is now rejected before the project is created, `--default-agent` accepts only known agents, and `--default-agent none` clears the setting.
+- An invalid `config.json` now causes a warning, and `--default-agent` no longer overwrites it.
+- Pre-launch updates are stopped after 20 seconds, so an unresponsive server cannot block the agent. They no longer replace a newer install with an older release, and `-Version` on a Git checkout reports an error instead of being ignored.
+- Existing folders inside a Git repository are no longer turned into nested repositories.
+- `:yolo` works with current Codex versions; note that it also turns off Codex's sandbox. Codex accepts a prompt when resuming, and Gemini resumes its latest session.
+- Aider and OpenCode receive prompt words as a prompt instead of as file or folder names, and Aider restores its chat history on resume.
+- `:pick` ignores prompt words, with a warning, instead of passing them as a session name. Agents without a picker resume their last session.
+- `agents.json` entries now merge with the built-in agent instead of removing every capability they leave out.
+- Non-ASCII Git names, project text and settings are no longer garbled, in Windows PowerShell or when read from Git's own configuration. Prompts containing double quotes reach the agent as one argument in Windows PowerShell, and for agents installed as batch files in every version.
+- The PowerShell installer leaves the rest of a profile byte for byte unchanged and handles install paths with apostrophes or non-ASCII characters.
+- Falling back to the current terminal after Windows Terminal refuses a tab works from PowerShell again, Tab completion quotes project names with spaces, and unquoted commas in PowerShell prompts are kept.
+- lnch works from network paths, `--doctor` no longer reports a missing projects folder as unwritable, and failed post-create commands are reported.
+- Transcripts count records they cannot read, dashboard JSON timestamps always include a time zone, and omp sessions are no longer listed as active when that is unknown. `lnch --sessions` is faster.
+- Added Google Antigravity CLI (`--agent antigravity`): start or continue `agy` interactively, select it by last workspace activity, and inspect local sessions and available transcripts.
 - Bare `lnch` now opens the live dashboard (`--top`) instead of the separate project picker.
 - Pressing `Enter` on a dashboard project resumes its owning agent in a new tab while keeping the dashboard open. Named `lnch <name>` commands remain inline by default.
 - Managed WT-compatible launches now resolve the terminal executable from the current `WT_SESSION` process ancestry before consulting `PATH`, so tabs opened from the unpackaged WTX fork stay in WTX instead of stock Windows Terminal.

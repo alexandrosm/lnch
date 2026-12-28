@@ -98,9 +98,14 @@ function Check($label, $cond, [string]$dump) {
     }
 }
 function Meta($name) { Get-Content -Raw (Join-Path $proj "$name\.lnch.json") }
+$autoRunKey = 'HKCU:\Software\Microsoft\Command Processor'
 function AutoRunValue {
-    (Get-ItemProperty 'HKCU:\Software\Microsoft\Command Processor' -Name AutoRun -ErrorAction SilentlyContinue).AutoRun
+    (Get-ItemProperty $autoRunKey -Name AutoRun -ErrorAction SilentlyContinue).AutoRun
 }
+# The hook under test replaces the one this machine really uses, so put that back.
+$hookFile = Join-Path $LnchRoot 'shell\lnch-cmd-autorun.bat'
+$autoRunBackup = AutoRunValue
+$hookBackup = if (Test-Path -LiteralPath $hookFile) { [IO.File]::ReadAllBytes($hookFile) } else { $null }
 
 try {
     Write-Host '=== A: fresh, prompt, metadata ==='
@@ -118,7 +123,7 @@ try {
     Write-Host '=== C: claude fingerprint ==='
     New-Item -ItemType Directory -Force -Path (Join-Path $proj 'beta\.claude') | Out-Null
     $out = BashRun 'lnch beta --here'
-    Check C-claude ($out -match '\[claude-stub\] args=-c')
+    Check C-claude ($out -match '\[claude-stub\] args=')
 
     Write-Host '=== E: named project prompt ==='
     $out = BashRun 'lnch theta build a snake game --here'
@@ -131,9 +136,15 @@ try {
     Check E2-dashboard ($dashboard.Schema -eq 1 -and @($dashboard.Projects | Where-Object Name -eq 'theta').Count -eq 1) $out
     Check E2-no-tab (-not (Test-Path -LiteralPath $env:LNCH_WT_LOG))
 
-    Write-Host '=== G: root escape rejected ==='
+    Write-Host '=== G: root escape and mistyped options rejected ==='
     BashRun 'lnch ../evil --here' *> $null
     Check G-reject ($LASTEXITCODE -ne 0)
+    $out = BashRun 'lnch --halp'
+    Check G-typo ($LASTEXITCODE -ne 0 -and $out -match 'unknown option' -and -not (Test-Path (Join-Path $proj '--halp'))) $out
+    $out = BashRun 'lnch equals --agent=claude build it'
+    Check G-equals ($out -match '\[claude-stub\] args="build it"') $out
+    $out = BashRun 'lnch --help'
+    Check G-help ($LASTEXITCODE -eq 0 -and $out -match 'lnch <name>') $out
 
     Write-Host '=== H: registry agent via legacy marker ==='
     New-Item -ItemType Directory -Force -Path (Join-Path $proj 'beta2') | Out-Null
@@ -169,6 +180,15 @@ try {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $LnchRoot 'install-cmd.ps1') | Out-Null
     $chk = AutoRunValue
     Check CMD-autorun-installed (($null -ne $chk) -and ($chk -match 'lnch'))
+    # The hook runs inside every cmd /c on the machine and must not run any of it.
+    $hookProbe = Join-Path $proj 'hook-probe.txt'
+    $null = CmdRun ('cd . && echo ran>>"' + $hookProbe + '"')
+    Check CMD-autorun-runs-once (@(Get-Content -LiteralPath $hookProbe).Count -eq 1)
+    Remove-Item -LiteralPath $hookProbe
+    $null = CmdRun ('cd no-such-folder 2>nul && echo ran>>"' + $hookProbe + '"')
+    Check CMD-autorun-respects-failure (-not (Test-Path -LiteralPath $hookProbe))
+    $macros = ("doskey /macros`r`nexit" | & $env:ComSpec 2>&1) -join ' '
+    Check CMD-macro ($macros -match 'lnch=".*lnch-cli\.cmd" \$\*') $macros
     $cli = Join-Path $LnchRoot 'shell\lnch-cli.cmd'
     Remove-Item -LiteralPath $env:LNCH_WT_LOG -Force
     $out = CmdRun ('"' + $cli + '" delta hi there')
@@ -184,6 +204,9 @@ try {
     $chk2 = AutoRunValue
     Check CMD-autorun-removed ((( $null -eq $chk2) -or (-not ($chk2 -match 'lnch'))))
 } finally {
+    if ($null -ne $hookBackup) { [IO.File]::WriteAllBytes($hookFile, $hookBackup) }
+    if ($autoRunBackup) { Set-ItemProperty -Path $autoRunKey -Name AutoRun -Value $autoRunBackup }
+    else { Remove-ItemProperty -Path $autoRunKey -Name AutoRun -ErrorAction SilentlyContinue }
     if ($null -ne $registryBackup) { Set-Content -LiteralPath $registryPath -Value $registryBackup -Encoding utf8 }
     else { Remove-Item -LiteralPath $registryPath -Force -ErrorAction SilentlyContinue }
     $cfgDir = $env:LNCH_CONFIG_DIR

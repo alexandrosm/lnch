@@ -2,25 +2,41 @@
 $script:LnchSessionInventoryCache = $null
 
 function script:Read-LnchJsonlRecords {
-    param([string]$Path, [int]$Limit = 0)
+    # Limit is the number of records looked at. Pattern skips records that do not matter,
+    # judged by how their line starts. Losses counts the ones that could not be read.
+    param([string]$Path, [int]$Limit = 0, [string]$Pattern, [hashtable]$Losses)
     $records = New-Object System.Collections.ArrayList
+    $examined = 0
+    $lineNumber = 0
     $stream = $null
     $reader = $null
     try {
         $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
         $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
         $reader = New-Object System.IO.StreamReader($stream)
-        $lineNumber = 0
-        while (-not $reader.EndOfStream -and ($Limit -le 0 -or $records.Count -lt $Limit)) {
+        while (-not $reader.EndOfStream -and ($Limit -le 0 -or $examined -lt $Limit)) {
             $lineNumber++
             $line = $reader.ReadLine()
-            if ([string]::IsNullOrWhiteSpace($line) -or $line.Length -gt 16777216) { continue }
+            # Some lines run to megabytes, and PowerShell 7 hands method arguments to the
+            # virus scanner, so test only the start.
+            $start = if ($line.Length -gt 512) { $line.Substring(0, 512) } else { $line }
+            if ([string]::IsNullOrWhiteSpace($start)) { continue }
+            $examined++
+            if ($Pattern -and $start -notmatch $Pattern) { continue }
+            if ($line.Length -gt 16777216) {
+                if ($null -ne $Losses) { Add-LnchTranscriptLoss $Losses 'oversized-record' 'A record larger than 16 MB was omitted.' }
+                continue
+            }
             try {
                 $value = $line | ConvertFrom-Json
                 $records.Add([pscustomobject]@{ Line = $lineNumber; Value = $value }) | Out-Null
-            } catch { }
+            } catch {
+                if ($null -ne $Losses) { Add-LnchTranscriptLoss $Losses 'unparsed-record' 'A record that PowerShell cannot parse as JSON was omitted.' }
+            }
         }
-    } catch { }
+    } catch {
+        if ($null -ne $Losses) { Add-LnchTranscriptLoss $Losses 'unreadable-transcript' "Reading stopped after line ${lineNumber}: $($_.Exception.Message)" }
+    }
     finally {
         if ($reader) { $reader.Dispose() }
         elseif ($stream) { $stream.Dispose() }
@@ -87,8 +103,8 @@ function script:New-LnchSessionMetadata {
         ProjectId           = if ($project) { Get-LnchWorkspaceId $project } else { $null }
         ProjectPath         = $project
         Title               = ConvertTo-LnchSessionPreview $Title
-        CreatedAt           = $(if ($CreatedAt) { (ConvertTo-LnchActivityTime $CreatedAt).ToString('o') } else { $null })
-        UpdatedAt           = $(if ($UpdatedAt) { (ConvertTo-LnchActivityTime $UpdatedAt).ToString('o') } else { $null })
+        CreatedAt           = ConvertTo-LnchTimestamp $CreatedAt
+        UpdatedAt           = ConvertTo-LnchTimestamp $UpdatedAt
         ParentId            = $ParentId
         Kind                = $Kind
         AgentNickname       = $AgentNickname
@@ -145,29 +161,21 @@ function script:Get-LnchFirstUserPreview {
 
 function script:Get-LnchOmpSessions {
     param([object]$AgentState, [hashtable]$Sessions)
-    $activePaths = @{}
+    # Assistant and tool records make up nearly all of a session and are not listed.
+    $listed = '"type":\s*"(?:session|title|model_change)"|"role":\s*"user"'
     foreach ($store in @($AgentState.Datastores | Where-Object { $_.Kind -in @('agent-home', 'xdg-home') -and $_.Readable })) {
-        $breadcrumbs = Join-Path $store.Path 'terminal-sessions'
-        if (Test-Path -LiteralPath $breadcrumbs -PathType Container) {
-            foreach ($crumb in @(Get-ChildItem -LiteralPath $breadcrumbs -File -ErrorAction SilentlyContinue)) {
-                try {
-                    $lines = @(Get-Content -LiteralPath $crumb.FullName -TotalCount 3)
-                    if ($lines.Count -ge 2) { $activePaths[(Get-LnchProjectKey $lines[1])] = $true }
-                } catch { }
-            }
-        }
         $root = Join-Path $store.Path 'sessions'
         if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
         foreach ($bucket in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
             foreach ($file in @(Get-ChildItem -LiteralPath $bucket.FullName -File -Filter '*.jsonl' -ErrorAction SilentlyContinue)) {
-                $records = @(Read-LnchJsonlRecords $file.FullName 256)
+                $records = @(Read-LnchJsonlRecords $file.FullName 256 -Pattern $listed)
                 $header = $records.Value | Where-Object type -eq 'session' | Select-Object -First 1
                 if (-not $header) { continue }
                 $titleRecord = $records.Value | Where-Object type -eq 'title' | Select-Object -First 1
                 $modelRecord = $records.Value | Where-Object type -eq 'model_change' | Select-Object -Last 1
                 $title = if ($header.title) { $header.title } elseif ($titleRecord.title) { $titleRecord.title } else { Get-LnchFirstUserPreview 'omp' $records }
-                $active = $activePaths.ContainsKey((Get-LnchProjectKey $file.FullName))
-                Add-LnchSessionMetadata $Sessions (New-LnchSessionMetadata 'omp' $header.id $header.cwd $title $header.timestamp $file.LastWriteTimeUtc $header.parentSession $modelRecord.model $false $active $file.FullName 'session-jsonl' "omp --resume $($header.id)")
+                # omp records the last session of each terminal, not whether it is still open.
+                Add-LnchSessionMetadata $Sessions (New-LnchSessionMetadata 'omp' $header.id $header.cwd $title $header.timestamp $file.LastWriteTimeUtc $header.parentSession $modelRecord.model $false $null $file.FullName 'session-jsonl' "omp --resume $($header.id)")
             }
         }
     }
@@ -229,7 +237,7 @@ function script:Get-LnchGeminiSessions {
         $registryPath = Join-Path $store.Path 'projects.json'
         if (Test-Path -LiteralPath $registryPath -PathType Leaf) {
             try {
-                $registry = Get-Content -LiteralPath $registryPath -Raw | ConvertFrom-Json
+                $registry = Get-Content -LiteralPath $registryPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 foreach ($property in @($registry.projects.PSObject.Properties)) { $projectPaths[[string]$property.Value] = $property.Name }
             } catch { }
         }
@@ -239,7 +247,7 @@ function script:Get-LnchGeminiSessions {
             $projectPath = $projectPaths[$projectDir.Name]
             $marker = Join-Path $projectDir.FullName '.project_root'
             if (-not $projectPath -and (Test-Path -LiteralPath $marker -PathType Leaf)) {
-                try { $projectPath = (Get-Content -LiteralPath $marker -Raw).Trim() } catch { }
+                try { $projectPath = (Get-Content -LiteralPath $marker -Raw -Encoding UTF8).Trim() } catch { }
             }
             $chats = Join-Path $projectDir.FullName 'chats'
             if (-not (Test-Path -LiteralPath $chats -PathType Container)) { continue }
@@ -247,7 +255,7 @@ function script:Get-LnchGeminiSessions {
                 $id = $null; $title = $null; $created = $file.CreationTimeUtc; $model = $null
                 if ($file.Extension -eq '.json') {
                     try {
-                        $conversation = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+                        $conversation = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
                         $id = $conversation.sessionId
                         $created = $conversation.startTime
                         $title = $conversation.summary
@@ -270,6 +278,32 @@ function script:Get-LnchGeminiSessions {
     }
 }
 
+function script:Get-LnchAntigravityUserText {
+    param([string]$Content)
+    if ($Content -match '(?s)\A<USER_REQUEST>(.*?)</USER_REQUEST>(?=\s*(?:<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|\z))') {
+        return $Matches[1].Trim()
+    }
+    $Content
+}
+
+function script:Get-LnchAntigravitySessions {
+    param($AgentState, [hashtable]$Sessions)
+    foreach ($chat in (Get-LnchAntigravityConversations $AgentState)) {
+        $title = $null; $created = $null
+        if ($chat.TranscriptPath) {
+            $header = @(Read-LnchJsonlRecords $chat.TranscriptPath 1)
+            if ($header.Count) {
+                $first = $header[0].Value
+                $created = ConvertTo-LnchActivityTime $first.created_at
+                if ($first.type -eq 'USER_INPUT' -and $first.source -eq 'USER_EXPLICIT') { $title = Get-LnchAntigravityUserText $first.content }
+            }
+        }
+        $resume = if ($chat.CanResume) { "agy --conversation $($chat.Id)" }
+        $confidence = if ($chat.ProjectPath) { 'verified' } else { 'unresolved' }
+        Add-LnchSessionMetadata $Sessions (New-LnchSessionMetadata -Agent antigravity -NativeId $chat.Id -ProjectPath $chat.ProjectPath -Title $title -CreatedAt $created -UpdatedAt $chat.Updated -TranscriptPath $chat.TranscriptPath -Source 'local-conversation' -ResumeCommand $resume -Confidence $confidence)
+    }
+}
+
 function script:Get-LnchAiderSessions {
     param([object]$AgentState, [hashtable]$Sessions)
     foreach ($project in @($AgentState.Projects | Where-Object Path)) {
@@ -278,7 +312,7 @@ function script:Get-LnchAiderSessions {
         $file = Get-Item -LiteralPath $history
         $title = $null
         try {
-            foreach ($line in @(Get-Content -LiteralPath $history -TotalCount 200)) {
+            foreach ($line in @(Get-Content -LiteralPath $history -TotalCount 200 -Encoding UTF8)) {
                 if ($line.StartsWith('#### ')) { $title = $line.Substring(5); break }
             }
         } catch { }
@@ -295,7 +329,7 @@ function script:Get-LnchOpenCodeSessions {
         if (Test-Path -LiteralPath $legacy -PathType Container) {
             foreach ($file in @(Get-ChildItem -LiteralPath $legacy -File -Recurse -Filter '*.json' -ErrorAction SilentlyContinue)) {
                 try {
-                    $session = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+                    $session = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
                     $directory = if ($session.directory) { $session.directory } elseif ($session.path -and $session.path.root) { $session.path.root } else { $null }
                     if ($directory -and $session.id) {
                         Add-LnchSessionMetadata $Sessions (New-LnchSessionMetadata 'opencode' $session.id $directory $session.title $session.time.created $session.time.updated $session.parentID $session.model.modelID $false $null $file.FullName 'legacy-session-json' "opencode --session $($session.id)")
@@ -306,7 +340,7 @@ function script:Get-LnchOpenCodeSessions {
     }
     if ($AgentState.Executable) {
         try {
-            $raw = (& $AgentState.Executable session list --format json 2>$null) -join [Environment]::NewLine
+            $raw = [string](Get-LnchCommandOutput -Path $AgentState.Executable -Arguments @('session', 'list', '--format', 'json'))
             $start = $raw.IndexOf('['); $end = $raw.LastIndexOf(']')
             if ($start -ge 0 -and $end -ge $start) {
                 foreach ($session in @(($raw.Substring($start, $end - $start + 1)) | ConvertFrom-Json)) {
@@ -352,7 +386,7 @@ function global:Get-LnchSessionInventory {
     )
     $scopeKey = if ($Agent) { (@($Agent | Sort-Object -Unique) -join ',') } else { '*' }
     $cacheKey = (($cacheVariables | ForEach-Object { "$_=$([Environment]::GetEnvironmentVariable($_, 'Process'))" }) -join '|') + "|agents=$scopeKey"
-    $cacheKey += "|cwd=$((Get-Location).Path)|roots=$(@(Get-LnchProjectRoots) -join '|')"
+    $cacheKey += "|cwd=$((Get-Location -PSProvider FileSystem).ProviderPath)|roots=$(@(Get-LnchProjectRoots) -join '|')"
     $cacheValid = -not $Refresh -and $script:LnchSessionInventoryCache -and
         $script:LnchSessionInventoryCache.Key -eq $cacheKey -and
         (([datetime]::UtcNow - $script:LnchSessionInventoryCache.CreatedAt).TotalSeconds -lt 15)
@@ -360,7 +394,7 @@ function global:Get-LnchSessionInventory {
         $projectInventory = $script:LnchSessionInventoryCache.ProjectInventory
         $items = @($script:LnchSessionInventoryCache.Sessions)
     } else {
-        $projectInventory = Get-LnchProjectInventory
+        $projectInventory = Get-LnchProjectInventory -SkipVersion
         $sessions = @{}
         foreach ($agentState in $projectInventory.Agents) {
             if ($Agent -and $Agent -notcontains $agentState.Agent) { continue }
@@ -369,6 +403,7 @@ function global:Get-LnchSessionInventory {
                 'claude'   { Get-LnchClaudeSessions $agentState $sessions }
                 'codex'    { Get-LnchCodexSessions $agentState $sessions }
                 'gemini'   { Get-LnchGeminiSessions $agentState $sessions }
+                'antigravity' { Get-LnchAntigravitySessions $agentState $sessions }
                 'aider'    { Get-LnchAiderSessions $agentState $sessions }
                 'opencode' { Get-LnchOpenCodeSessions $agentState $sessions }
                 'qwen'     { Get-LnchQwenSessions $agentState $sessions }

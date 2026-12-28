@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lnch remote bootstrap for bash/zsh boxes:
 #   curl -fsSL https://raw.githubusercontent.com/alexandrosm/lnch/main/bootstrap.sh | bash
-# Optional: ./bootstrap.sh vX.Y.Z pins a tagged release (default: latest release,
+# Optional: ./bootstrap.sh vX.Y.Z installs that tagged release (default: latest release,
 # falling back to the main branch when the API is unreachable). Tagged downloads
 # are SHA256-verified against the release's SHA256SUMS.
 set -euo pipefail
@@ -30,6 +30,11 @@ fetch_and_verify() {
 }
 
 if [[ -e "$DEST/.git" ]]; then
+    if [[ -n "$VERSION" && "$VERSION" != main ]]; then
+        echo "$DEST is a Git checkout, so a release cannot be installed over it." >&2
+        echo "To switch it to $VERSION, run: git -C \"$DEST\" checkout $VERSION" >&2
+        exit 1
+    fi
     echo 'updating existing clone...'
     git -C "$DEST" pull --ff-only
 else

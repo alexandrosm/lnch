@@ -158,7 +158,7 @@ function global:Get-LnchProjectDashboardSnapshot {
         $meta = $null
         $metaPath = Get-LnchProjectMetaPath -Dir $directory.FullName
         if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
-            try { $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json } catch { }
+            try { $meta = Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
         }
 
         $agents = @($activeSessions | ForEach-Object { [string]$_.Agent } | Where-Object { $_ } | Sort-Object -Unique)
@@ -208,7 +208,8 @@ function global:Get-LnchProjectDashboardSnapshot {
         $state = Get-LnchDashboardProjectState -Sessions $projectSessions
         $modelSession = @($activeSessions + $projectSessions | Where-Object { $_ -and $_.PSObject.Properties['Model'] -and $_.Model } | Select-Object -First 1)
         $model = if ($modelSession.Count -gt 0) { [string]$modelSession[0].Model } else { $null }
-        $updatedAt = if ($latest -and $latest.UpdatedAt) { [string]$latest.UpdatedAt } elseif ($meta -and $meta.updated) { [string]$meta.updated } else { $directory.LastWriteTimeUtc.ToString('o') }
+        $updatedAt = ConvertTo-LnchTimestamp $(if ($latest -and $latest.UpdatedAt) { $latest.UpdatedAt } else { $meta.updated })
+        if (-not $updatedAt) { $updatedAt = $directory.LastWriteTimeUtc.ToString('o') }
 
         $projects.Add([pscustomobject][ordered]@{
             Name              = $directory.Name
@@ -475,7 +476,7 @@ function script:Get-LnchDashboardOrderedProjects {
 
 function script:Get-LnchDashboardAvailableAgents {
     $agents = @($script:AgentProfiles.Keys | Where-Object {
-        @(Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0
+        Get-LnchAgentApplication $_
     } | Sort-Object)
     if ($agents.Count -eq 0) { return @('omp') }
     $agents
@@ -640,6 +641,7 @@ function global:Invoke-LnchDashboardProjectLaunch {
         Agent    = $Agent
         Accepted = $true
         Ready    = [bool]$launchResult.Ready
+        Error    = $launchResult.Error
         LaunchId = [string]$launchResult.Context.LaunchId
     }
 }
@@ -677,22 +679,58 @@ function script:Start-LnchDashboardProjectProcess {
 
     $shellExecutable = if ($shell) { $shell.Source } else { Join-Path $PSHOME 'powershell.exe' }
     $lnchScript = Join-Path $script:LnchRoot 'Lnch.ps1'
+    # The process has no visible window, so it reports back through this file.
+    $reportPath = Join-Path ([System.IO.Path]::GetTempPath()) "lnch-dashboard-$([guid]::NewGuid().ToString('N')).txt"
     $command = @(
         '$ErrorActionPreference = ''Stop'''
+        'try {'
         ('. {0}' -f (ConvertTo-LnchPowerShellLiteral $lnchScript))
-        ($launchCommand + ' | Out-Null')
+        ('$launch = ' + $launchCommand)
+        'if (-not $launch.Ready) { throw "the tab was opened, but nothing has started in it yet ($($launch.Error))" }'
+        '} catch {'
+        ('[System.IO.File]::WriteAllText({0}, $_.Exception.Message)' -f (ConvertTo-LnchPowerShellLiteral $reportPath))
+        'exit 1'
+        '}'
     ) -join [Environment]::NewLine
     $encodedCommand = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
-    $process = Start-Process -FilePath $shellExecutable -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedCommand" -WorkingDirectory $script:LnchRoot -WindowStyle Hidden -PassThru
+    # NonInteractive turns any prompt nobody could see into a reported failure.
+    $process = Start-Process -FilePath $shellExecutable -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedCommand" -WorkingDirectory $script:LnchRoot -WindowStyle Hidden -PassThru
     [pscustomobject]@{
-        Name      = $resolved.Name
-        Existing  = [bool]$Existing
-        Agent     = $Agent
-        GitName   = $identity.Name
-        GitEmail  = $identity.Email
-        Process   = $process
-        StartedAt = [datetime]::UtcNow
+        Name       = $resolved.Name
+        Existing   = [bool]$Existing
+        Agent      = $Agent
+        GitName    = $identity.Name
+        GitEmail   = $identity.Email
+        Process    = $process
+        ReportPath = $reportPath
+        StartedAt  = [datetime]::UtcNow
     }
+}
+
+function script:Receive-LnchDashboardProjectResult {
+    # $null while the launch is still running, then what to tell the user about it.
+    param([Parameter(Mandatory)]$Request)
+    if (-not $Request.Process.HasExited) { return $null }
+    $exitCode = [int]$Request.Process.ExitCode
+    $Request.Process.Dispose()
+    if ($exitCode -eq 0) {
+        if ($Request.Existing) { return "Opened $($Request.Name) in a new tab." }
+        return "Started $($Request.Name) with $($Request.Agent) as $($Request.GitName)."
+    }
+    $reason = "exit code $exitCode"
+    if (Test-Path -LiteralPath $Request.ReportPath -PathType Leaf) {
+        $reason = ([System.IO.File]::ReadAllText($Request.ReportPath) -replace '\s+', ' ').Trim()
+        Remove-Item -LiteralPath $Request.ReportPath -Force
+    }
+    "Could not start $($Request.Name): $reason"
+}
+
+function script:ConvertTo-LnchDashboardPaint {
+    # Frames are drawn over one another, so every line first erases the one below it.
+    param([Parameter(Mandatory)][string]$Frame)
+    $esc = [char]27
+    $newLine = [Environment]::NewLine
+    "$esc[H$esc[K" + $Frame.Replace($newLine, "$newLine$esc[K") + "$esc[J"
 }
 
 function script:Get-LnchDashboardFrame {
@@ -950,6 +988,9 @@ function global:Show-LnchDashboard {
 
     $originalTitle = $null
     try { $originalTitle = [Console]::Title; [Console]::Title = 'lnch top' } catch { }
+    # The console's legacy code page lacks the box corners, the status marks and most names.
+    $originalEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     [Console]::Write("$esc[?1049h$esc[?25l")
     try {
         while ($true) {
@@ -957,19 +998,10 @@ function global:Show-LnchDashboard {
 
             if ($projectLaunch) {
                 try {
-                    if ($projectLaunch.Process.HasExited) {
-                        $exitCode = [int]$projectLaunch.Process.ExitCode
-                        if ($exitCode -eq 0) {
-                            $notice = if ($projectLaunch.Existing) {
-                                "Opened $($projectLaunch.Name) in a new tab."
-                            } else {
-                                "Started $($projectLaunch.Name) with $($projectLaunch.Agent) as $($projectLaunch.GitName)."
-                            }
-                        } else {
-                            $notice = "Failed to start $($projectLaunch.Name) (exit $exitCode)."
-                        }
-                        $noticeUntil = $now.AddSeconds(5)
-                        $projectLaunch.Process.Dispose()
+                    $launchNotice = Receive-LnchDashboardProjectResult -Request $projectLaunch
+                    if ($launchNotice) {
+                        $notice = $launchNotice
+                        $noticeUntil = $now.AddSeconds(10)
                         $projectLaunch = $null
                         $nextRefresh = [datetime]::MinValue
                         $renderPending = $true
@@ -1243,13 +1275,14 @@ function global:Show-LnchDashboard {
             }
             if ($renderPending) {
                 $frame = Get-LnchDashboardFrame -Snapshot $snapshot -Width $windowWidth -Height $windowHeight -SelectedIndex $selectedIndex -Color -CreateState $createState -Notice $notice -Loading:$loading
-                [Console]::Write("$esc[H$frame$esc[J")
+                [Console]::Write((ConvertTo-LnchDashboardPaint -Frame $frame))
                 $renderPending = $false
             }
             [System.Threading.Thread]::Sleep(15)
         }
     } finally {
         [Console]::Write("$esc[0m$esc[?25h$esc[?1049l")
+        [Console]::OutputEncoding = $originalEncoding
         if ($projectLaunch) { try { $projectLaunch.Process.Dispose() } catch { } }
         Close-LnchDashboardSnapshotWorker -Worker $worker
         Close-LnchDashboardIdentityRequest -Request $identityRequest

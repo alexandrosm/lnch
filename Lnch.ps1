@@ -8,6 +8,7 @@
 #   lnch <name> ... -Yolo     shorthand for the :yolo capability
 #
 #   CAPABILITY VERBS (may appear anywhere among the prompt words):
+#     :new               start a fresh session instead of resuming
 #     :pick              resume, choosing among past sessions
 #     :plan :edits       approval ladder (where the agent supports it)
 #     :yolo              auto-approve everything
@@ -22,9 +23,9 @@
 #   not evidence of agent usage; an explicit -Agent always wins.
 #
 #   AGENT REGISTRY: built-ins below; an optional agents.json next to this script
-#   merges over them. Two accepted shapes per agent:
+#   merges over them, one capability at a time. Two accepted shapes per agent:
 #     v2:  "caps": { "resume": {"args":["-c"]}, "mode:yolo": {"args":["--flag"]} }
-#          plus optional takesPromptOnResume
+#          plus optional takesPromptOnResume; a capability set to null is removed
 #     v0.3 legacy: continueArgs / takesPromptOnContinue / yoloFlags (auto-migrated)
 #
 #   -Here   force inline; -TerminalMode tab opts into a new tab.
@@ -36,8 +37,9 @@
 
 $script:LnchRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $script:LnchVersion = '1.6.1'
-$script:KnownVerbs = @('pick', 'yolo', 'plan', 'edits', 'resume', 'resume-pick', 'model')
-$script:BuiltInAgentNames = @('omp', 'claude', 'codex', 'gemini', 'aider', 'opencode', 'qwen')
+$script:KnownVerbs = @('new', 'pick', 'yolo', 'plan', 'edits', 'resume', 'resume-pick', 'model')
+$script:BuiltInAgentNames = @('omp', 'claude', 'codex', 'gemini', 'antigravity', 'aider', 'opencode', 'qwen')
+. (Join-Path $script:LnchRoot 'NativeCommand.ps1')
 . (Join-Path $script:LnchRoot 'AgentDiscovery.ps1')
 . (Join-Path $script:LnchRoot 'ProjectDiscovery.ps1')
 . (Join-Path $script:LnchRoot 'SessionDiscovery.ps1')
@@ -48,7 +50,9 @@ $script:BuiltInAgentNames = @('omp', 'claude', 'codex', 'gemini', 'aider', 'open
 
 # Built-in registry: capability manifest per agent. Only VERIFIED mappings ship;
 # agents.json fills the gaps (that is the point of the tent).
-$script:AgentProfiles = @{
+#   NeedsSession  the CLI exits with an error when it has nothing to resume
+#   PromptFlag    the CLI reads a bare argument as something other than a prompt
+$script:BuiltInAgentProfiles = @{
     omp = @{
         TakesPromptOnResume = $true
         Caps                = @{
@@ -61,7 +65,7 @@ $script:AgentProfiles = @{
     claude = @{
         TakesPromptOnResume = $true
         Caps                = @{
-            'resume'      = @{ Args = @('-c') }
+            'resume'      = @{ Args = @('-c'); NeedsSession = $true }
             'resume-pick' = @{ Args = @('--resume') }
             'mode:yolo'   = @{ Args = @('--dangerously-skip-permissions') }
             'mode:plan'   = @{ Args = @('--permission-mode', 'plan') }
@@ -70,27 +74,43 @@ $script:AgentProfiles = @{
         }
     }
     codex = @{
-        TakesPromptOnResume = $false
+        TakesPromptOnResume = $true
         Caps                = @{
             'resume'      = @{ Args = @('resume', '--last') }
             'resume-pick' = @{ Args = @('resume') }
-            'mode:yolo'   = @{ Args = @('--full-auto') }
+            'mode:yolo'   = @{ Args = @('--dangerously-bypass-approvals-and-sandbox') }
             'model'       = @{ Args = @('-m') }
         }
     }
     gemini = @{
         TakesPromptOnResume = $true
-        Caps                = @{}
+        Caps                = @{
+            'resume' = @{ Args = @('--resume', 'latest'); NeedsSession = $true }
+        }
+    }
+    antigravity = @{
+        Command             = 'agy'
+        PromptFlag          = '-i'
+        TakesPromptOnResume = $true
+        Caps                = @{
+            'resume'     = @{ Args = @('--continue') }
+            'mode:yolo'  = @{ Args = @('--dangerously-skip-permissions') }
+            'mode:plan'  = @{ Args = @('--mode', 'plan') }
+            'mode:edits' = @{ Args = @('--mode', 'accept-edits') }
+            'model'      = @{ Args = @('--model') }
+        }
     }
     aider = @{
-        TakesPromptOnResume = $false
+        PromptFlag          = '--message'
+        TakesPromptOnResume = $true
         Caps                = @{
-            'resume'    = @{ Args = @('--resume') }
+            'resume'    = @{ Args = @('--restore-chat-history') }
             'mode:yolo' = @{ Args = @('--yes-always') }
             'model'     = @{ Args = @('--model') }
         }
     }
     opencode = @{
+        PromptFlag          = '--prompt'
         TakesPromptOnResume = $true
         Caps                = @{
             'resume' = @{ Args = @('--continue') }
@@ -105,35 +125,41 @@ $script:AgentProfiles = @{
 }
 
 function global:Get-LnchAgentRegistry {
-    # builtins -> overlay agents.json (v2 caps shape or v0.3 legacy shape)
+    # builtins -> overlay agents.json (v2 caps shape or v0.3 legacy shape). Whatever
+    # an entry leaves out keeps its built-in mapping.
     $table = @{}
-    foreach ($k in $script:AgentProfiles.Keys) {
-        $table[$k] = @{
-            TakesPromptOnResume = $script:AgentProfiles[$k].TakesPromptOnResume
-            Caps                = $script:AgentProfiles[$k].Caps
-        }
+    foreach ($k in $script:BuiltInAgentProfiles.Keys) {
+        $table[$k] = $script:BuiltInAgentProfiles[$k].Clone()
+        $table[$k].Caps = $script:BuiltInAgentProfiles[$k].Caps.Clone()
     }
     $registry = Join-Path $script:LnchRoot 'agents.json'
     if (Test-Path -LiteralPath $registry) {
         try {
-            $custom = Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json
+            $custom = Get-Content -LiteralPath $registry -Raw -Encoding UTF8 | ConvertFrom-Json
             foreach ($prop in $custom.PSObject.Properties) {
                 $e = $prop.Value
+                if ($null -eq $e) { continue }
+                if (-not $table.ContainsKey($prop.Name)) { $table[$prop.Name] = @{ TakesPromptOnResume = $true; Caps = @{} } }
+                $caps = $table[$prop.Name].Caps
+                $declared = @{}
                 if ($e.caps) {
-                    $caps = @{}
                     foreach ($cp in $e.caps.PSObject.Properties) {
-                        $caps[$cp.Name] = @{ Args = @(@($cp.Value.args) | Where-Object { $_ }) }
+                        if ($null -eq $cp.Value) { $caps.Remove($cp.Name) } else { $declared[$cp.Name] = $cp.Value.args }
                     }
-                    $take = if ($null -ne $e.takesPromptOnResume) { [bool]$e.takesPromptOnResume } else { $true }
+                    $take = $e.takesPromptOnResume
                 } else {
                     # v0.3 legacy shape
-                    $caps = @{
-                        'resume'    = @{ Args = @(@($e.continueArgs) | Where-Object { $_ }) }
-                        'mode:yolo' = @{ Args = @(@($e.yoloFlags) | Where-Object { $_ }) }
-                    }
-                    $take = if ($null -ne $e.takesPromptOnContinue) { [bool]$e.takesPromptOnContinue } else { $true }
+                    if ($e.PSObject.Properties['continueArgs']) { $declared['resume'] = $e.continueArgs }
+                    if ($e.PSObject.Properties['yoloFlags']) { $declared['mode:yolo'] = $e.yoloFlags }
+                    $take = $e.takesPromptOnContinue
                 }
-                $table[$prop.Name] = @{ TakesPromptOnResume = $take; Caps = $caps }
+                foreach ($cap in $declared.Keys) {
+                    $caps[$cap] = @{
+                        Args         = @(@($declared[$cap]) | Where-Object { $_ })
+                        NeedsSession = $caps[$cap].NeedsSession
+                    }
+                }
+                if ($null -ne $take) { $table[$prop.Name].TakesPromptOnResume = [bool]$take }
             }
         } catch {
             Write-Warning "agents.json ignored (invalid JSON): $_"
@@ -143,6 +169,15 @@ function global:Get-LnchAgentRegistry {
 }
 
 $script:AgentProfiles = Get-LnchAgentRegistry
+
+function script:Resolve-LnchAgentName {
+    # The registry's own spelling of an agent name; throws for an unknown one.
+    param([string]$Name)
+    $known = @($script:AgentProfiles.Keys | Sort-Object)
+    $match = @($known | Where-Object { $_ -eq $Name.Trim() })
+    if ($match.Count -eq 0) { throw "unknown agent '$Name' (known: $($known -join ', '))" }
+    $match[0]
+}
 
 function global:Get-LnchConfigPath {
     if ($env:LNCH_CONFIG_DIR) { return $env:LNCH_CONFIG_DIR }
@@ -163,14 +198,34 @@ function global:Get-LnchProjectsRoot {
     if ($env:LNCH_PROJECTS_DIR) {
         return [System.IO.Path]::GetFullPath($env:LNCH_PROJECTS_DIR)
     }
-    $cwd = (Get-Location).Path
+    # On a network share, Path would carry a "FileSystem::" prefix.
+    $cwd = (Get-Location -PSProvider FileSystem).ProviderPath
     return [System.IO.Path]::GetFullPath((Join-Path $cwd 'projects'))
 }
 
-function global:Get-LnchUserConfig {
+$script:LnchConfigProblem = $null
+
+function script:Read-LnchUserConfig {
+    # $null without a config. An unreadable one throws, so that no caller mistakes a
+    # typo for an empty config and writes over it.
     $p = Join-Path (Get-LnchConfigPath) 'config.json'
-    if (Test-Path -LiteralPath $p) {
-        try { return Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { }
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try {
+        $text = Get-Content -LiteralPath $p -Raw -Encoding UTF8 -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($text)) { $text | ConvertFrom-Json -ErrorAction Stop }
+    } catch {
+        throw "$p is not valid JSON: $($_.Exception.Message)"
+    }
+}
+
+function global:Get-LnchUserConfig {
+    try { return Read-LnchUserConfig } catch {
+        # One launch reads the config several times; say it once.
+        $problem = [string]$_.Exception.Message
+        if ($script:LnchConfigProblem -ne $problem) {
+            $script:LnchConfigProblem = $problem
+            Write-Warning "ignoring your settings: $problem"
+        }
     }
     $null
 }
@@ -239,20 +294,19 @@ function global:Get-LnchPostCreateHook {
 function global:Set-LnchDefaultAgent {
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$Agent)
-    $dir = Get-LnchConfigPath
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $p = Join-Path $dir 'config.json'
+    $name = if ([string]::IsNullOrWhiteSpace($Agent) -or $Agent.Trim() -eq 'none') { $null } else { Resolve-LnchAgentName $Agent }
+    $p = Join-Path (Get-LnchConfigPath) 'config.json'
     $payload = [ordered]@{}
-    $existing = Get-LnchUserConfig
+    $existing = Read-LnchUserConfig
     if ($existing) {
         foreach ($property in $existing.PSObject.Properties) { $payload[$property.Name] = $property.Value }
     }
-    $payload.defaultAgent = if ([string]::IsNullOrWhiteSpace($Agent)) { $null } else { $Agent.Trim() }
+    $payload.defaultAgent = $name
     if ($PSCmdlet.ShouldProcess($p, 'write default agent config')) {
-        $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $p -Encoding utf8
+        Write-LnchAtomicJson -Path $p -Value $payload
     }
-    if ([string]::IsNullOrWhiteSpace($Agent)) { Write-Host 'default agent cleared' }
-    else { Write-Host "default agent set to '$($Agent.Trim())'" }
+    if ($name) { Write-Host "default agent set to '$name'" }
+    else { Write-Host 'default agent cleared' }
 }
 
 $script:LnchGitHubIdentityChecked = $false
@@ -293,8 +347,8 @@ function script:Get-LnchGitHubIdentity {
     $gh = @(Get-Command gh -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
     if (-not $gh) { return $null }
     try {
-        $json = @(& $gh.Source api user 2>$null) -join [Environment]::NewLine
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) { return $null }
+        $json = Get-LnchCommandOutput -Path $gh.Source -Arguments @('api', 'user') -TimeoutMs 10000
+        if ([string]::IsNullOrWhiteSpace($json)) { return $null }
         $githubProfile = $json | ConvertFrom-Json
         if (-not $githubProfile.login) { return $null }
         $script:LnchGitHubIdentityCache = [pscustomobject]@{
@@ -320,6 +374,7 @@ function global:Get-LnchGitIdentityCandidates {
         if (-not $seen.Add($key)) { return }
         $items.Add([pscustomobject]@{
             Id     = $Id
+            Valid  = $true
             Label  = "$Prefix`: $($identity.Name) <$($identity.Email)>"
             Name   = $identity.Name
             Email  = $identity.Email
@@ -335,10 +390,10 @@ function global:Get-LnchGitIdentityCandidates {
 
     $git = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
     if ($git) {
-        $globalName = @(& $git.Source config --global --get user.name 2>$null | Select-Object -First 1)
-        $globalEmail = @(& $git.Source config --global --get user.email 2>$null | Select-Object -First 1)
-        if ($globalName.Count -gt 0 -and $globalEmail.Count -gt 0) {
-            & $addIdentity 'git-global' ([string]$globalName[0]) ([string]$globalEmail[0]) 'git-global' 'Git global'
+        $globalName = Get-LnchCommandOutput -Path $git.Source -Arguments @('config', '--global', '--get', 'user.name')
+        $globalEmail = Get-LnchCommandOutput -Path $git.Source -Arguments @('config', '--global', '--get', 'user.email')
+        if ($globalName -and $globalEmail) {
+            & $addIdentity 'git-global' $globalName $globalEmail 'git-global' 'Git global'
         }
     }
 
@@ -405,7 +460,8 @@ function script:Select-LnchGitIdentity {
 function script:Resolve-LnchRepositoryGitIdentity {
     param(
         [AllowEmptyString()][string]$GitName,
-        [AllowEmptyString()][string]$GitEmail
+        [AllowEmptyString()][string]$GitEmail,
+        [switch]$NonInteractive
     )
     if ($GitName -or $GitEmail) {
         $explicit = Resolve-LnchGitIdentityValues -Name $GitName -Email $GitEmail -Source custom
@@ -414,7 +470,7 @@ function script:Resolve-LnchRepositoryGitIdentity {
     }
 
     $candidates = @(Get-LnchGitIdentityCandidates)
-    if (Test-LnchInteractiveTerminal) { return Select-LnchGitIdentity -Candidates $candidates }
+    if (-not $NonInteractive -and (Test-LnchInteractiveTerminal)) { return Select-LnchGitIdentity -Candidates $candidates }
     $automatic = @($candidates | Where-Object { -not $_.Custom } | Select-Object -First 1)
     if ($automatic.Count -gt 0) { return $automatic[0] }
     throw 'No Git identity is available. Configure git user.name/user.email or pass --git-name and --git-email.'
@@ -432,6 +488,15 @@ function script:Set-LnchRepositoryGitIdentity {
     Write-Host "Git identity: $($Identity.Name) <$($Identity.Email)> [$($Identity.Source)]"
 }
 
+function script:Test-LnchGitWorkTree {
+    # Whether a folder already belongs to a repository, its own or one around it.
+    param([Parameter(Mandatory)][string]$Git, [Parameter(Mandatory)][string]$Directory)
+    if (Test-Path -LiteralPath (Join-Path $Directory '.git')) { return $true }
+    $inside = Get-LnchCommandOutput -Path $Git -Arguments @('-C', $Directory, 'rev-parse', '--is-inside-work-tree')
+    if ("$inside".Trim() -ne 'true') { return $false }
+    # A folder the surrounding repository ignores is not part of it.
+    $null -eq (Get-LnchCommandOutput -Path $Git -Arguments @('-C', $Directory, 'check-ignore', '--quiet', '.'))
+}
 
 function script:Get-LnchRootVersion {
     param([Parameter(Mandatory)][string]$Root)
@@ -445,7 +510,11 @@ function script:Get-LnchRootVersion {
     $null
 }
 
+# Enough for a slow pull, short enough that a dead server cannot hold up an agent.
+$script:LnchUpdateTimeoutSeconds = 20
+
 function script:Invoke-LnchSelfUpdate {
+    param([Parameter(Mandatory)][datetime]$Deadline)
     $bootstrap = Join-Path $script:LnchRoot 'bootstrap.ps1'
     if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) {
         throw "bootstrap.ps1 not found under $script:LnchRoot"
@@ -456,10 +525,22 @@ function script:Invoke-LnchSelfUpdate {
         if (-not $command) { throw 'PowerShell executable not found for lnch update' }
         $engine = $command.Source
     }
-    $updateArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bootstrap, '-Destination', $script:LnchRoot, '-ContinueLaunch')
-    & $engine @updateArgs
-    $updateExitCode = $LASTEXITCODE
-    if ($updateExitCode -ne 0) { throw "bootstrap exited with code $updateExitCode" }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $engine
+    $info.Arguments = ConvertTo-LnchCommandLine @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bootstrap, '-Destination', $script:LnchRoot, '-ContinueLaunch')
+    $info.WorkingDirectory = $script:LnchRoot
+    $info.UseShellExecute = $false
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        while (-not $process.WaitForExit(100)) {
+            if ([datetime]::UtcNow -ge $Deadline) { throw "not finished after $script:LnchUpdateTimeoutSeconds seconds" }
+        }
+        if ($process.ExitCode -ne 0) { throw "bootstrap exited with code $($process.ExitCode)" }
+    } finally {
+        # Also reached on Ctrl+C. Git runs further down, so the whole tree has to go.
+        if (-not $process.HasExited) { Stop-LnchProcessTree $process.Id }
+        $process.Dispose()
+    }
     $installedVersion = Get-LnchRootVersion -Root $script:LnchRoot
     if (-not $installedVersion) { throw "bootstrap completed without a readable lnch version under $script:LnchRoot" }
 }
@@ -474,7 +555,8 @@ function script:Invoke-LnchUpdateFlow {
             New-Item -ItemType Directory -Path $configDir -Force | Out-Null
         }
         $lockPath = Join-Path $configDir 'update.lock'
-        $deadline = [datetime]::UtcNow.AddMinutes(2)
+        # Waiting for another launch's update counts against the same limit.
+        $deadline = [datetime]::UtcNow.AddSeconds($script:LnchUpdateTimeoutSeconds)
         do {
             try {
                 $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -489,7 +571,7 @@ function script:Invoke-LnchUpdateFlow {
 
         Write-Host 'updating lnch before agent launch...'
         try {
-            Invoke-LnchSelfUpdate
+            Invoke-LnchSelfUpdate -Deadline $deadline
             Write-Host "lnch update complete (v$(Get-LnchRootVersion -Root $script:LnchRoot)); continuing agent launch"
         } catch {
             Write-Warning "lnch update failed ($($_.Exception.Message)); continuing agent launch"
@@ -522,7 +604,7 @@ function global:Get-ProjectAgent {
     $meta = Get-LnchProjectMetaPath -Dir $Dir
     if (Test-Path -LiteralPath $meta -PathType Leaf) {
         try {
-            $stored = Get-Content -LiteralPath $meta -Raw | ConvertFrom-Json
+            $stored = Get-Content -LiteralPath $meta -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($stored.agent -and $script:AgentProfiles.ContainsKey($stored.agent)) {
                 $selected = [string]$stored.agent
                 # Legacy "updated" was written before startup, even on failure.
@@ -557,7 +639,7 @@ function global:Write-ProjectMeta {
     $path = Get-LnchProjectMetaPath -Dir $Dir
     $prev = $null
     if (Test-Path -LiteralPath $path) {
-        try { $prev = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { }
+        try { $prev = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
     }
     # An older concurrent session may finish after a newer launch.
     $previousUsage = if ($prev) { ConvertTo-LnchActivityTime $prev.lastUsed } else { $null }
@@ -622,6 +704,7 @@ function global:Select-LnchAgent {
 }
 
 $script:LnchCliSwitchOptions = @{
+    '-help' = 'Help'; '--help' = 'Help'; '-h' = 'Help'
     '-yolo' = 'Yolo'; '--yolo' = 'Yolo'
     '-here' = 'Here'; '--here' = 'Here'
     '-no-dashboard' = 'NoDashboard'; '--no-dashboard' = 'NoDashboard'
@@ -673,6 +756,49 @@ $script:LnchCliValueOptions = @{
     '--git-email' = @{ Parameter = 'GitEmail'; Error = '--git-email requires a value' }
 }
 
+# A dash, a letter and no spaces before any "=". A quoted prompt that merely contains
+# an option does not match, so quoting always sends text through.
+$script:LnchOptionPattern = '(?s)\A(--?[a-z][a-z0-9-]*)(?:=(.*))?\z'
+
+# Options that do something other than launch, and so cannot come with a prompt.
+$script:LnchManagementOptions = [ordered]@{
+    Help = '--help'; Version = '--version'; Doctor = '--doctor'; Discover = '--discover'
+    Sessions = '--sessions'; Transcript = '--transcript'; Top = '--top'; Tabs = '--tabs'
+    SetDefaultAgent = '--default-agent'; Prune = '--prune'; IncludeChildren = '--include-children'; Json = '--json'
+}
+
+function script:Show-LnchHelp {
+    Write-Output @"
+lnch v$script:LnchVersion
+
+  lnch                        open the dashboard
+  lnch <name> [words...]      open a project, creating it if needed; the words are the prompt
+
+Verbs, anywhere after the name:
+  :new                        start a fresh session instead of resuming
+  :pick                       choose among past sessions
+  :resume                     resume even if lnch finds no session here
+  :plan  :edits  :yolo        plan first, auto-accept edits, or approve everything
+  :model <value>              model for this session
+
+Options:
+  --agent <name>              agent for this launch
+  --here                      run in this terminal, whatever the saved mode
+  --terminal <mode>           inline, tab, split-right, split-down or new-window
+  --no-dashboard              return to the shell after opening a terminal
+  --git-name, --git-email     Git author for a new repository
+  --default-agent <name>      save the default agent; "none" clears it
+
+Other commands (add --json for JSON):
+  --top   --tabs [--prune]   --sessions [project]   --transcript <agent:id>
+  --discover   --doctor   --version
+
+PowerShell also takes these as -Agent, -Here, -TerminalMode and so on.
+Put a prompt in quotes if any of its words start with "-".
+Everything else: https://github.com/alexandrosm/lnch
+"@
+}
+
 function global:ConvertFrom-LnchCliArguments {
     [CmdletBinding()]
     param([AllowEmptyCollection()][object[]]$Arguments = @())
@@ -682,21 +808,27 @@ function global:ConvertFrom-LnchCliArguments {
     $prompt = New-Object 'System.Collections.Generic.List[string]'
     for ($index = 0; $index -lt $Arguments.Count; $index++) {
         $token = [string]$Arguments[$index]
-        if ($script:LnchCliSwitchOptions.ContainsKey($token)) {
-            $call[$script:LnchCliSwitchOptions[$token]] = $true
+        if ($token -notmatch $script:LnchOptionPattern) {
+            if ($null -eq $name) { $name = $token }
+            else { $prompt.Add($token) }
             continue
         }
-        if ($script:LnchCliValueOptions.ContainsKey($token)) {
-            $option = $script:LnchCliValueOptions[$token]
+        $flag = $Matches[1]
+        $value = $Matches[2]
+        if ($script:LnchCliSwitchOptions.ContainsKey($flag)) {
+            if ($null -ne $value) { throw "$flag does not take a value" }
+            $call[$script:LnchCliSwitchOptions[$flag]] = $true
+            continue
+        }
+        $option = $script:LnchCliValueOptions[$flag]
+        if (-not $option) { throw "unknown option '$flag' (see lnch --help). If it belongs to the prompt, put the whole prompt in quotes." }
+        if ($null -eq $value) {
             $index++
-            if ($index -ge $Arguments.Count) { throw $option.Error }
-            $value = [string]$Arguments[$index]
-            if ($option.Integer -and $value -notmatch '^\d+$') { throw $option.Error }
-            $call[$option.Parameter] = if ($option.Integer) { [int]$value } else { $value }
-            continue
+            if ($index -lt $Arguments.Count) { $value = [string]$Arguments[$index] }
         }
-        if ($null -eq $name) { $name = $token }
-        else { $prompt.Add($token) }
+        if ([string]::IsNullOrEmpty($value)) { throw $option.Error }
+        if ($option.Integer -and $value -notmatch '^\d+$') { throw $option.Error }
+        $call[$option.Parameter] = if ($option.Integer) { [int]$value } else { $value }
     }
 
     if ($null -ne $name) { $call.Name = $name }
@@ -710,7 +842,7 @@ function global:lnch {
         [Parameter(Position = 0)]
         [string]$Name,
         [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
-        [string[]]$Prompt,
+        [object[]]$Prompt,
         [switch]$Yolo,
         [switch]$Here,
         [switch]$NoDashboard,
@@ -723,6 +855,7 @@ function global:lnch {
         [string]$GitName,
         [string]$GitEmail,
         [string]$SetDefaultAgent,
+        [Alias('h')][switch]$Help,
         [switch]$Doctor,
         [switch]$Discover,
         [switch]$Sessions,
@@ -748,25 +881,13 @@ function global:lnch {
     )
     # Entry scripts request a status without mixing it into agent stdout.
     if ($null -ne $ExitCode) { $ExitCode.Value = 0 }
-    # PowerShell 5.1 treats GNU-style options as positional strings. Normalize
-    # recognized long options through the same parser used by cmd/bash/zsh.
-    $rawCliArguments = New-Object 'System.Collections.Generic.List[string]'
-    if ($PSBoundParameters.ContainsKey('Name')) { $rawCliArguments.Add([string]$Name) }
-    if ($PSBoundParameters.ContainsKey('Prompt')) {
-        foreach ($argument in $Prompt) { $rawCliArguments.Add([string]$argument) }
-    }
-    $containsLongOption = $false
-    foreach ($argument in $rawCliArguments) {
-        if ($argument.StartsWith('--') -and (
-            $script:LnchCliSwitchOptions.ContainsKey($argument) -or
-            $script:LnchCliValueOptions.ContainsKey($argument)
-        )) {
-            $containsLongOption = $true
-            break
-        }
-    }
-    if ($containsLongOption) {
-        $normalizedCall = ConvertFrom-LnchCliArguments -Arguments $rawCliArguments.ToArray()
+    # PowerShell reads an unquoted "red,green" as a list, but it was typed as one word.
+    $Prompt = @(foreach ($word in $Prompt) { if ($word -is [array]) { $word -join ',' } else { [string]$word } })
+    # PowerShell treats GNU-style options as positional strings. Send them through the
+    # same parser used by cmd/bash/zsh, which also rejects unknown ones.
+    $words = @(if ($PSBoundParameters.ContainsKey('Name')) { [string]$Name }) + $Prompt
+    if (@($words | Where-Object { $_.StartsWith('--') -and $_ -match $script:LnchOptionPattern }).Count -gt 0) {
+        $normalizedCall = ConvertFrom-LnchCliArguments -Arguments $words
         foreach ($parameterName in @($PSBoundParameters.Keys)) {
             if ($parameterName -notin @('Name', 'Prompt')) {
                 $normalizedCall[$parameterName] = $PSBoundParameters[$parameterName]
@@ -776,8 +897,22 @@ function global:lnch {
         return
     }
 
+    if ($Prompt.Count -gt 0) {
+        foreach ($mode in $script:LnchManagementOptions.Keys) {
+            if ($PSBoundParameters.ContainsKey($mode)) {
+                Write-Error "$($script:LnchManagementOptions[$mode]) cannot be combined with a prompt. If it belongs to the prompt, put the whole prompt in quotes."
+                return
+            }
+        }
+    }
+    # A child process prints warnings to stdout, where they would break the JSON.
+    if ($Json) { $WarningPreference = 'SilentlyContinue' }
 
     # --- management modes ------------------------------------------------
+    if ($Help) {
+        Show-LnchHelp
+        return
+    }
     if ($Version) {
         Write-Output ("lnch v{0}" -f $script:LnchVersion)
         return
@@ -818,29 +953,42 @@ function global:lnch {
             if ($c) { Write-Host ("[ok] {0,-11} {1}" -f $tool, $c.Source) }
             else { Write-Host ("[--] {0,-11} not found" -f $tool) }
         }
-        $verbs = @('resume', 'resume-pick', 'mode:yolo', 'mode:plan', 'model')
-        Write-Host ('{0,-9} {1}' -f 'agent', ($verbs -join '  '))
+        $verbs = @('resume', 'resume-pick', 'mode:yolo', 'mode:plan', 'mode:edits', 'model')
+        Write-Host ('     {0,-11} {1}' -f 'agent', ($verbs -join '  '))
         foreach ($a in ($script:AgentProfiles.Keys | Sort-Object)) {
-            $exe = @(Get-Command $a -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
+            $exe = Get-LnchAgentApplication $a
             $cells = foreach ($v in $verbs) {
-                if ($script:AgentProfiles[$a].Caps.ContainsKey($v)) { ' yes' } else { '  - ' }
+                $cell = if ($script:AgentProfiles[$a].Caps.ContainsKey($v)) { 'yes' } else { '-' }
+                $cell.PadRight($v.Length)
             }
             $tag = if ($exe) { 'ok' } else { '--' }
-            Write-Host ("[{0}] {1,-9} {2}" -f $tag, $a, ($cells -join ' '))
+            Write-Host ("[{0}] {1,-11} {2}" -f $tag, $a, ($cells -join '  '))
+        }
+        $configPath = Join-Path (Get-LnchConfigPath) 'config.json'
+        try {
+            $null = Read-LnchUserConfig
+            if (Test-Path -LiteralPath $configPath) { Write-Host "[ok] user config $configPath" }
+            else { Write-Host "[--] user config $configPath (none yet)" }
+        } catch {
+            Write-Host "[!!] user config $($_.Exception.Message)"
         }
         $hooks = @(Get-LnchPostCreateHook)
         Write-Host ("[--] post-create hooks configured: {0}" -f $hooks.Count)
         try { $rootNow = Get-LnchProjectsRoot } catch { $rootNow = '<invalid>' }
+        # The first launch creates a missing root, so what counts is the folder above it.
+        $probeRoot = $rootNow
+        while ($probeRoot -and -not (Test-Path -LiteralPath $probeRoot -PathType Container)) { $probeRoot = Split-Path -Parent $probeRoot }
+        $pending = if ($probeRoot -eq $rootNow) { '' } else { ', created on first use' }
         $writable = $false
         $probeStream = $null
         try {
-            $probe = Join-Path $rootNow ('.lnch-doctor-' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $probe = Join-Path $probeRoot ('.lnch-doctor-' + [guid]::NewGuid().ToString('N') + '.tmp')
             $probeStream = [IO.FileStream]::new($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
             $writable = $true
         } catch { } finally {
             if ($probeStream) { $probeStream.Dispose() }
         }
-        Write-Host ("[{0}] projects root {1} (writable={2})" -f ($(if ($writable) { 'ok' } else { '!!' })), $rootNow, $writable)
+        Write-Host ("[{0}] projects root {1} (writable={2}{3})" -f ($(if ($writable) { 'ok' } else { '!!' })), $rootNow, $writable, $pending)
         foreach ($secondaryRoot in @(Get-LnchSecondaryProjectRoots)) {
             $available = Test-Path -LiteralPath $secondaryRoot -PathType Container
             Write-Host ("[{0}] secondary projects root {1}" -f ($(if ($available) { 'ok' } else { '--' })), $secondaryRoot)
@@ -980,9 +1128,6 @@ function global:lnch {
         }
         Write-LnchTerminalReceipt -Context $launcherContext -State child-started | Out-Null
     }
-    if (-not (Test-Path -LiteralPath $rootFull -PathType Container)) {
-        New-Item -ItemType Directory -Path $rootFull -Force | Out-Null
-    }
 
     $gitCommand = @(Get-Command git -CommandType Application -ErrorAction SilentlyContinue) | Select-Object -First 1
     if (-not $gitCommand) {
@@ -990,11 +1135,63 @@ function global:lnch {
         Write-Error 'git not found in PATH'
         return
     }
-    $needsGitInitialization = -not (Test-Path -LiteralPath (Join-Path $dir '.git'))
+
+    $isNew = -not (Test-Path -LiteralPath $dir)
+    # The parent creates the directory before launching a tab. Preserve whether
+    # this is the project's first session independently from filesystem existence.
+    $freshSession = $isNew -or ($FromLauncher -and $launcherFresh)
+
+    # --- agent and terminal resolution ------------------------------------
+    # Everything that can be rejected is, before a project gets created for it.
+    if ($FromLauncher -and $launcherAgent) {
+        $agent = $launcherAgent
+    } elseif ($Agent) {
+        $agent = $Agent
+    } elseif (-not $freshSession) {
+        $agent = Get-ProjectAgent -Dir $dir
+    } else {
+        $installed = @($script:AgentProfiles.Keys | Where-Object {
+            Get-LnchAgentApplication $_
+        } | Sort-Object)
+        $def = Get-LnchDefaultAgent
+        if ($def -and ($installed | Where-Object { $_ -eq $def })) {
+            $agent = $def
+            Write-Host "using default agent '$def' (change: lnch -SetDefaultAgent <name>|none)"
+        }
+        elseif ($installed.Count -eq 1) { $agent = $installed[0] }
+        elseif ($installed.Count -gt 1) {
+            $agent = Select-LnchAgent -Candidates $installed
+            if (-not $agent) { $agent = 'omp' }
+            Write-Host "selected agent: $agent (make permanent: lnch -SetDefaultAgent $agent)"
+        }
+        else {
+            $agent = 'omp'
+            Write-Warning 'no registered agents found on PATH; defaulting to omp'
+        }
+    }
+    try {
+        $agent = Resolve-LnchAgentName $agent
+    } catch {
+        $message = [string]$_.Exception.Message
+        if ($launcherContext) { Write-LnchTerminalReceipt -Context $launcherContext -State failed -ErrorMessage $message | Out-Null }
+        Write-Error $message
+        return
+    }
+
+    # Explicit options and saved policy override the invocation's default mode.
+    $managed = $false
+    if (-not $FromLauncher) {
+        $requestedMode = if ($Here -or $TerminalBackend -eq 'inline') { 'inline' } else { $TerminalMode }
+        $terminal = Get-LnchTerminalConfig -Mode $requestedMode -DefaultMode $defaultTerminalMode -Backend $TerminalBackend -Window $TerminalWindow -ProfileName $TerminalProfile -TitleTemplate $TerminalTitle -TabColor $TabColor -ColorScheme $ColorScheme -AgentTermPath $AgentTermPath -AgentTermHome $AgentTermHome -AgentTermPort $AgentTermPort -ReadinessTimeoutMs $ReadinessTimeoutMs -Agent $agent
+        $managed = $terminal.Mode -ne 'inline' -and $terminal.Backend -ne 'inline'
+    }
+
+    $needsGitInitialization = $isNew -or -not (Test-LnchGitWorkTree -Git $gitCommand.Source -Directory $dir)
     $gitIdentity = $null
     if ($needsGitInitialization) {
         try {
-            $gitIdentity = Resolve-LnchRepositoryGitIdentity -GitName $GitName -GitEmail $GitEmail
+            # The dashboard launches from a hidden window, where nobody sees a prompt.
+            $gitIdentity = Resolve-LnchRepositoryGitIdentity -GitName $GitName -GitEmail $GitEmail -NonInteractive:($null -ne $LaunchBatch)
         } catch {
             $message = [string]$_.Exception.Message
             if ($launcherContext) { Write-LnchTerminalReceipt -Context $launcherContext -State failed -ErrorMessage $message | Out-Null }
@@ -1007,10 +1204,9 @@ function global:lnch {
         }
     }
 
-    $isNew = -not (Test-Path -LiteralPath $dir)
-    # The parent creates the directory before launching a tab. Preserve whether
-    # this is the project's first session independently from filesystem existence.
-    $freshSession = $isNew -or ($FromLauncher -and $launcherFresh)
+    if (-not (Test-Path -LiteralPath $rootFull -PathType Container)) {
+        New-Item -ItemType Directory -Path $rootFull -Force | Out-Null
+    }
     if ($isNew) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         Write-Host "created $dir"
@@ -1070,67 +1266,28 @@ function global:lnch {
         Write-Host 'initialized git repo'
     }
 
-    # --- agent resolution -------------------------------------------------
-    if ($FromLauncher -and $launcherAgent) {
-        $agent = $launcherAgent
-    } elseif ($Agent) {
-        $agent = $Agent
-    } elseif (-not $freshSession) {
-        $agent = Get-ProjectAgent -Dir $dir
-    } else {
-        $installed = @($script:AgentProfiles.Keys | Where-Object {
-            @(Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0
-        } | Sort-Object)
-        $def = Get-LnchDefaultAgent
-        if ($def -and ($installed | Where-Object { $_ -eq $def })) {
-            $agent = $def
-            Write-Host "using default agent '$def' (change: lnch -SetDefaultAgent <name>|none)"
-        }
-        elseif ($installed.Count -eq 1) { $agent = $installed[0] }
-        elseif ($installed.Count -gt 1) {
-            $agent = Select-LnchAgent -Candidates $installed
-            if (-not $agent) { $agent = 'omp' }
-            Write-Host "selected agent: $agent (make permanent: lnch -SetDefaultAgent $agent)"
-        }
-        else {
-            $agent = 'omp'
-            Write-Warning 'no registered agents found on PATH; defaulting to omp'
-        }
-    }
-    if (-not $script:AgentProfiles.ContainsKey($agent)) {
-        $message = "unknown agent '$agent' (known: $($script:AgentProfiles.Keys -join ', '))"
-        if ($launcherContext) { Write-LnchTerminalReceipt -Context $launcherContext -State failed -ErrorMessage $message | Out-Null }
-        Write-Error $message
-        return
-    }
-
-
-    # Explicit options and saved policy override the invocation's default mode.
-    if (-not $FromLauncher) {
-        $requestedMode = if ($Here -or $TerminalBackend -eq 'inline') { 'inline' } else { $TerminalMode }
-        $terminal = Get-LnchTerminalConfig -Mode $requestedMode -DefaultMode $defaultTerminalMode -Backend $TerminalBackend -Window $TerminalWindow -ProfileName $TerminalProfile -TitleTemplate $TerminalTitle -TabColor $TabColor -ColorScheme $ColorScheme -AgentTermPath $AgentTermPath -AgentTermHome $AgentTermHome -AgentTermPort $AgentTermPort -ReadinessTimeoutMs $ReadinessTimeoutMs -Agent $agent
-        if ($terminal.Mode -ne 'inline' -and $terminal.Backend -ne 'inline') {
-            $verbPayload = @()
-            foreach ($verbItem in $verbs) { $verbPayload += $verbItem }
-            $context = New-LnchLaunchContext -Name $Name -Directory $dir -Root $rootFull -Agent $agent -Prompt @($Prompt) -Verbs $verbPayload -Fresh $isNew -Terminal $terminal
-            if ($null -ne $LaunchBatch) {
-                $LaunchBatch.Add($context) | Out-Null
-                return
-            }
-            $launchResult = @(Invoke-LnchTerminal -Contexts @($context))[0]
-            if ($launchResult.Accepted) {
-                if (-not $launchResult.Ready) { Write-Warning "terminal accepted $Name, but child readiness timed out (launch $($context.LaunchId))" }
-                else { Write-Host "-> $Name opened in $($context.Terminal.Backend)" }
-                if (Test-LnchDashboardAutoStart -NoDashboard:$NoDashboard) {
-                    [string[]]$dashboardRoots = if ($ResolvedRoot) { @($rootFull) } else { @(Get-LnchProjectRoots) }
-                    Show-LnchDashboard -Root $dashboardRoots[0] -ProjectRoots $dashboardRoots
-                }
-                return
-            }
-            Write-Warning "$($launchResult.Error); launching inline instead"
-            & ${function:lnch} -FromLauncher -LaunchId $context.LaunchId -RuntimeRoot $context.RuntimeRoot -ExitCode $ExitCode
+    if ($managed) {
+        $context = New-LnchLaunchContext -Name $Name -Directory $dir -Root $rootFull -Agent $agent -Prompt @($Prompt) -Verbs $verbs.ToArray() -Fresh $isNew -Terminal $terminal
+        if ($null -ne $LaunchBatch) {
+            $LaunchBatch.Add($context) | Out-Null
             return
         }
+        $launchResult = @(Invoke-LnchTerminal -Contexts @($context))[0]
+        if ($launchResult.Accepted) {
+            if (-not $launchResult.Ready) { Write-Warning "terminal accepted $Name, but nothing has started in it yet: $($launchResult.Error) (launch $($context.LaunchId))" }
+            else { Write-Host "-> $Name opened in $($context.Terminal.Backend)" }
+            if (Test-LnchDashboardAutoStart -NoDashboard:$NoDashboard) {
+                [string[]]$dashboardRoots = if ($ResolvedRoot) { @($rootFull) } else { @(Get-LnchProjectRoots) }
+                Show-LnchDashboard -Root $dashboardRoots[0] -ProjectRoots $dashboardRoots
+            }
+            return
+        }
+        Write-Warning "$($launchResult.Error); launching inline instead"
+        # A [ref] parameter rejects $null, so it is only passed on when there is one.
+        $fallback = @{ FromLauncher = $true; LaunchId = $context.LaunchId; RuntimeRoot = $context.RuntimeRoot }
+        if ($null -ne $ExitCode) { $fallback.ExitCode = $ExitCode }
+        & ${function:lnch} @fallback
+        return
     }
 
     $invokingLocation = Get-Location
@@ -1140,19 +1297,29 @@ function global:lnch {
         if ($freshSession) {
             foreach ($h in (Get-LnchPostCreateHook)) {
                 Write-Host "post-create hook: $h"
-                try { Invoke-Expression $h | Out-Null } catch { Write-Warning "post-create hook failed: $_" }
+                try {
+                    $global:LASTEXITCODE = 0
+                    Invoke-Expression $h | Out-Null
+                    if ($LASTEXITCODE -ne 0) { Write-Warning "post-create hook failed with exit code $LASTEXITCODE`: $h" }
+                } catch { Write-Warning "post-create hook failed: $_" }
             }
         }
 
         # --- apply capabilities ------------------------------------------------
-        $p        = $script:AgentProfiles[$agent]
-        $resuming = -not $freshSession
+        $p         = $script:AgentProfiles[$agent]
+        $requested = @($verbs | ForEach-Object { $_.Name })
+        $resuming  = -not $freshSession -and $requested -notcontains 'new'
+        $picking   = $resuming -and $p.Caps['resume-pick'] -and @($requested | Where-Object { $_ -in @('pick', 'resume-pick') }).Count -gt 0
+        # Some agents refuse to resume a folder they have no session for. An explicit
+        # :resume or :pick still goes through, in case lnch cannot see the session.
+        if ($resuming -and -not $picking -and $p.Caps['resume'].NeedsSession -and $requested -notcontains 'resume') {
+            $resuming = Test-LnchNativeSession -Agent $agent -Directory $dir
+        }
         $agentArgs = @()
 
-        $wantsPick = @($verbs | Where-Object { $_.Name -in @('pick', 'resume-pick') }).Count -gt 0
-        if ($resuming -and -not $wantsPick) {
-            $rcap = $p.Caps['resume']
-            if ($rcap) { $agentArgs += $rcap.Args }
+        if ($resuming) {
+            $sessionCap = if ($picking) { $p.Caps['resume-pick'] } else { $p.Caps['resume'] }
+            if ($sessionCap) { $agentArgs += $sessionCap.Args }
             elseif ($p.Caps.Count -gt 0) { Write-Warning "$agent declares no resume capability; starting a fresh session" }
         }
 
@@ -1164,8 +1331,8 @@ function global:lnch {
                 'pick'  { 'resume-pick' }
                 default { $v.Name }
             }
-            # Resume was applied above; an explicit picker takes precedence.
-            if ($capKey -eq 'resume' -or ($capKey -eq 'resume-pick' -and -not $resuming)) { continue }
+            # Whether and how to resume was settled above.
+            if ($capKey -in @('new', 'resume') -or ($capKey -eq 'resume-pick' -and ($picking -or -not $resuming))) { continue }
             $cap = $p.Caps[$capKey]
             if (-not $cap) {
                 Write-Warning "$agent does not support :$($v.Name); skipping"
@@ -1175,9 +1342,12 @@ function global:lnch {
             if ($capKey -eq 'model') { $agentArgs += $v.Value }
         }
 
-        if ($Prompt -and $resuming -and (-not $p.TakesPromptOnResume)) {
-            Write-Warning "dropping prompt ('$($Prompt -join ' ')): cannot combine with $agent resume"
+        if ($Prompt -and $picking) {
+            Write-Warning "dropping prompt ('$($Prompt -join ' ')'): $agent would take it for the name of the session to open"
+        } elseif ($Prompt -and $resuming -and (-not $p.TakesPromptOnResume)) {
+            Write-Warning "dropping prompt ('$($Prompt -join ' ')'): cannot combine with $agent resume"
         } elseif ($Prompt) {
+            if ($p.PromptFlag) { $agentArgs += $p.PromptFlag }
             $agentArgs += ($Prompt -join ' ')
         }
 
@@ -1192,7 +1362,9 @@ function global:lnch {
         try {
             $agentStartedAt = [datetime]::UtcNow
             $global:LASTEXITCODE = 0
-            & $agent @agentArgs
+            $command = if ($p.Command) { (Get-LnchAgentApplication $agent -Required).Source } else { $agent }
+            $nativeArgs = @(ConvertTo-LnchAgentArguments -Command $command -Arguments $agentArgs)
+            & $command @nativeArgs
             $agentExitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
             if ($null -ne $ExitCode) { $ExitCode.Value = $agentExitCode }
             if ($agentExitCode -eq 0) {
@@ -1214,14 +1386,19 @@ function global:lnch {
 Register-ArgumentCompleter -CommandName lnch -ParameterName Name -ScriptBlock {
     param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
     try { $roots = @(Get-LnchProjectRoots) } catch { return }
+    $prefix = $wordToComplete.Trim([char[]]"'`"")
     $seen = @{}
     foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-        foreach ($directory in @(Get-ChildItem -LiteralPath $root -Directory -Filter "$wordToComplete*" -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        foreach ($directory in @(Get-ChildItem -LiteralPath $root -Directory -Filter "$prefix*" -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $key = $directory.Name.ToLowerInvariant()
             if (-not $seen.ContainsKey($key)) {
                 $seen[$key] = $true
-                [System.Management.Automation.CompletionResult]::new($directory.Name)
+                # Quote whatever PowerShell would otherwise split or expand.
+                $text = if ($directory.Name -match '\A[\w.][\w.-]*\z') { $directory.Name } else {
+                    "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($directory.Name) + "'"
+                }
+                [System.Management.Automation.CompletionResult]::new($text, $directory.Name, 'ParameterValue', $directory.FullName)
             }
         }
     }

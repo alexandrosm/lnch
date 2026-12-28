@@ -22,7 +22,7 @@
     "Emit provenance and an explicit loss report for every translated session."
   ],
   "knownGaps": [
-    "Only OMP, Claude Code, and Codex were installed locally during this review; Gemini CLI, Aider, OpenCode, and Qwen Code were mapped from current official documentation and upstream source.",
+    "OMP, Claude Code, Codex, and Antigravity CLI were checked locally; Gemini CLI, Aider, OpenCode, and Qwen Code were mapped from official documentation and upstream source.",
     "Private formats and versioned SQLite schemas can change without compatibility guarantees. Adapter selection must be version-gated and fixture-tested.",
     "Provider-encrypted reasoning, signatures, prompt-cache identifiers, and account-affinity metadata are not portable. Preserve only opaque provenance when safe; never replay them as target credentials.",
     "Tool names, argument schemas, result envelopes, and call IDs differ. Unknown tools require a loss entry and a bounded textual representation.",
@@ -668,6 +668,52 @@
         "https://geminicli.com/docs/cli/auto-memory.md",
         "https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts",
         "https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/config/storage.ts"
+      ]
+    },
+    "antigravity": {
+      "displayName": "Google Antigravity CLI",
+      "verification": { "mode": "installed-cli-and-documented-workspace-cache", "version": "1.5.20" },
+      "roots": [{ "id": "user", "default": "~/.gemini/antigravity-cli" }],
+      "artifacts": [
+        {
+          "id": "workspace-cache",
+          "paths": ["<user>/cache/last_conversations.json"],
+          "scope": "user", "format": "json", "kind": "workspace-index", "transfer": "read-only-index",
+          "sensitivity": "private", "stability": "documented",
+          "notes": "Absolute workspace path to last conversation UUID, not a complete session list or a per-project activity clock."
+        },
+        {
+          "id": "conversation-store",
+          "paths": ["<user>/conversations/<uuid>.db", "<user>/conversations/<uuid>.pb"],
+          "scope": "session", "format": "sqlite-or-legacy-protobuf", "kind": "conversation", "transfer": "read-only-index",
+          "sensitivity": "secret-bearing", "stability": "private",
+          "notes": "Locate by filename; do not open, copy, compact, or modify the live database or its WAL."
+        },
+        {
+          "id": "display-log",
+          "paths": ["<user>/brain/<uuid>/.system_generated/logs/transcript.jsonl"],
+          "scope": "session", "format": "jsonl", "kind": "transcript", "transfer": "translate",
+          "sensitivity": "secret-bearing", "stability": "private",
+          "notes": "Optional display log, not a lossless export of the database."
+        },
+        {
+          "id": "authentication",
+          "paths": ["OS credential store", "environment:GEMINI_API_KEY"],
+          "scope": "user", "format": "keyring-or-environment", "kind": "credentials", "transfer": "exclude",
+          "sensitivity": "secret", "stability": "documented"
+        }
+      ],
+      "sessionInterop": {
+        "resume": ["agy --continue", "agy --conversation <uuid>", "/resume"],
+        "nativeImports": [{ "from": "antigravity-app", "command": "/resume", "scope": "Explicitly import a desktop conversation from the Other tab." }],
+        "nativeExports": [],
+        "preferredSource": "The selected conversation's display log, when present."
+      },
+      "evidence": [
+        "https://antigravity.google/docs/cli/reference/",
+        "https://antigravity.google/docs/cli/commands/resume/",
+        "https://antigravity.google/docs/install/",
+        "https://github.com/srjn45/warden/blob/main/docs/agent-backends/antigravity.md"
       ]
     },
     "aider": {

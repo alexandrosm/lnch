@@ -134,6 +134,11 @@ exit /b 0
     $timeoutResult = @(Invoke-LnchWindowsTerminal -Contexts @($timeoutContext))[0]
     Check 'readiness timeout detected' ($timeoutResult.Accepted -and -not $timeoutResult.Ready -and $timeoutResult.Error -eq 'child readiness timeout')
     Remove-Item -LiteralPath (Get-LnchLaunchContextPath $timeoutContext.LaunchId) -Force
+    $failedContext = New-LnchLaunchContext -Name failed -Directory $projectA -Root $testRoot -Agent omp -Prompt @() -Verbs @() -Fresh $false -Terminal $timeout
+    $null = Write-LnchTerminalReceipt -Context $failedContext -State failed -ErrorMessage 'no such agent'
+    $failedResult = @(Invoke-LnchWindowsTerminal -Contexts @($failedContext))[0]
+    Check 'failed child is not ready' ($failedResult.Accepted -and -not $failedResult.Ready -and $failedResult.Error -eq 'child failed: no such agent')
+    Remove-Item -LiteralPath (Get-LnchLaunchContextPath $failedContext.LaunchId) -Force
 
     $receiptContext = New-LnchLaunchContext -Name receipt -Directory $projectA -Root $testRoot -Agent omp -Prompt @('do', 'not', 'replay') -Verbs @([pscustomobject]@{ Name = 'yolo' }, [pscustomobject]@{ Name = 'model'; Value = 'opus-4.1' }) -Fresh $true -Terminal $defaults
     $initialContext = Receive-LnchLaunchContext -LaunchId $receiptContext.LaunchId
@@ -149,6 +154,8 @@ exit /b 0
     $restoredContext = Receive-LnchLaunchContext -LaunchId $receiptContext.LaunchId
     Check 'exited launch restores as resume' ($restoredContext.Restored -and -not $restoredContext.AlreadyActive -and -not $restoredContext.Fresh)
     Check 'restored context retains project identity' ($restoredContext.Name -eq 'receipt' -and $restoredContext.Directory -eq $projectA -and $restoredContext.Root -eq $testRoot -and $restoredContext.Agent -eq 'omp' -and $restoredContext.Model -eq 'opus-4.1')
+    Check 'restored start time keeps its time zone' ($restoredContext.CreatedAt -eq $initialContext.CreatedAt -or ([datetime]$restoredContext.CreatedAt).ToUniversalTime() -eq ([datetime]$initialContext.CreatedAt).ToUniversalTime())
+    Check 'restored start time is ISO 8601' ([string]$restoredContext.CreatedAt -match '^\d{4}-\d\d-\d\dT.*Z$')
     $restoring = Get-LnchTerminalSessions | Where-Object LaunchId -eq $receiptContext.LaunchId
     Check 'restore claim visible and active' ($restoring.Active -and $restoring.State -eq 'restoring')
     $null = Write-LnchTerminalReceipt -Context $restoredContext -State agent-exited -ExitCode 0

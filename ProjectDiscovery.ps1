@@ -38,7 +38,7 @@ function script:Get-LnchWorkspaceId {
         $meta = Join-Path $Path '.lnch.json'
         if (Test-Path -LiteralPath $meta -PathType Leaf) {
             try {
-                $stored = Get-Content -LiteralPath $meta -Raw | ConvertFrom-Json
+                $stored = Get-Content -LiteralPath $meta -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($stored.id) { return "lnch:$($stored.id)" }
             } catch { }
         }
@@ -69,6 +69,14 @@ function script:ConvertTo-LnchActivityTime {
         } catch { return $null }
     }
     try { return ([datetime]$Value).ToUniversalTime() } catch { return $null }
+}
+
+function script:ConvertTo-LnchTimestamp {
+    # ISO 8601 UTC, or $null. PowerShell 7 parses JSON timestamps into dates, and
+    # casting those back to a string drops the time zone.
+    param($Value)
+    $time = ConvertTo-LnchActivityTime $Value
+    if ($time) { $time.ToString('o') } else { $null }
 }
 
 function script:Add-LnchAgentProject {
@@ -221,7 +229,7 @@ function script:Get-LnchDiscoveryDirectories {
     $homePath = Get-LnchDiscoveryHome
     $roots += Join-Path $homePath 'projects'
     if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { $roots += 'C:\projects' }
-    $roots += (Get-Location).Path
+    $roots += (Get-Location -PSProvider FileSystem).ProviderPath
 
     $seen = @{}
     $result = @()
@@ -231,11 +239,12 @@ function script:Get-LnchDiscoveryDirectories {
         if (-not $root -or -not (Test-Path -LiteralPath $root -PathType Container)) { continue }
         $key = Get-LnchProjectKey $root
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $result += $root }
+        # Enumerated paths are already full, so the key needs no lookup per directory.
         foreach ($child in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $skipDirectories -notcontains $_.Name })) {
-            $childKey = Get-LnchProjectKey $child.FullName
+            $childKey = Get-LnchDashboardPathKey $child.FullName
             if (-not $seen.ContainsKey($childKey)) { $seen[$childKey] = $true; $result += $child.FullName }
             foreach ($grandchild in @(Get-ChildItem -LiteralPath $child.FullName -Directory -ErrorAction SilentlyContinue | Where-Object { $skipDirectories -notcontains $_.Name })) {
-                $grandchildKey = Get-LnchProjectKey $grandchild.FullName
+                $grandchildKey = Get-LnchDashboardPathKey $grandchild.FullName
                 if (-not $seen.ContainsKey($grandchildKey)) { $seen[$grandchildKey] = $true; $result += $grandchild.FullName }
             }
         }
@@ -255,18 +264,81 @@ function script:Add-LnchProjectMarkers {
         'qwen'     { @('.qwen') }
         default    { @() }
     }
+    if (-not $markers) { return }
     foreach ($directory in $Directories) {
-        $hits = @($markers | Where-Object { Test-Path -LiteralPath (Join-Path $directory $_) })
-        if ($hits.Count -eq 0) { continue }
         $last = $null
-        foreach ($marker in $hits) {
-            try {
-                $item = Get-Item -LiteralPath (Join-Path $directory $marker) -ErrorAction Stop
-                if (-not $last -or $item.LastWriteTimeUtc -gt $last) { $last = $item.LastWriteTimeUtc }
-            } catch { }
+        foreach ($marker in $markers) {
+            # One lookup answers for a file or folder, with the year 1601 when there is
+            # neither. The cmdlets take seconds for the thousands of these there are.
+            try { $time = [System.IO.File]::GetLastWriteTimeUtc([System.IO.Path]::Combine($directory, $marker)) } catch { continue }
+            if ($time.Year -gt 1601 -and (-not $last -or $time -gt $last)) { $last = $time }
         }
+        if (-not $last) { continue }
         $sessionCount = if ($Agent -eq 'aider' -and (Test-Path -LiteralPath (Join-Path $directory '.aider.chat.history.md'))) { 1 } else { 0 }
         Add-LnchAgentProject $Projects $directory $directory 'project-marker' $sessionCount $last 'inferred'
+    }
+}
+
+function script:Get-LnchAntigravityConversations {
+    param($AgentState, [switch]$MappedOnly, [string]$ProjectPath)
+    $target = if ($ProjectPath) { [IO.Path]::GetFullPath($ProjectPath).TrimEnd('\', '/') }
+    $pathComparison = if ([IO.Path]::DirectorySeparatorChar -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $uuid = '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z'
+    foreach ($store in $AgentState.Datastores) {
+        if ($store.Kind -ne 'user-home' -or -not $store.Readable) { continue }
+        $byId = @{}
+        $index = Join-Path $store.Path 'cache\last_conversations.json'
+        if ([IO.File]::Exists($index)) {
+            try {
+                $map = Get-Content -LiteralPath $index -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                foreach ($entry in $map.PSObject.Properties) {
+                    $id = $entry.Value
+                    if ($id -isnot [string] -or $id -notmatch $uuid) { continue }
+                    $path = $entry.Name
+                    if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                        if ($path -notmatch '^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)') { continue }
+                    } elseif (-not $path.StartsWith('/')) { continue }
+                    try { $path = [IO.Path]::GetFullPath($path) } catch { continue }
+                    # The same conversation may be indexed under two distinct workspaces.
+                    if (-not $byId.ContainsKey($id)) { $byId[$id] = $path }
+                    elseif ($byId[$id] -and -not [string]::Equals($byId[$id].TrimEnd('\', '/'), $path.TrimEnd('\', '/'), $pathComparison)) { $byId[$id] = $null }
+                }
+            } catch { } # The index is optional; never hide surviving local conversations.
+        }
+        $conversations = Join-Path $store.Path 'conversations'
+        $brain = Join-Path $store.Path 'brain'
+        if (-not $MappedOnly) {
+            foreach ($file in (Get-ChildItem -LiteralPath $conversations -File -ErrorAction SilentlyContinue)) {
+                if ($file.Extension -in @('.db', '.pb') -and $file.BaseName -match $uuid -and -not $byId.ContainsKey($file.BaseName)) {
+                    $byId[$file.BaseName] = $null
+                }
+            }
+            foreach ($dir in (Get-ChildItem -LiteralPath $brain -Directory -ErrorAction SilentlyContinue)) {
+                if ($dir.Name -match $uuid -and -not $byId.ContainsKey($dir.Name)) { $byId[$dir.Name] = $null }
+            }
+        }
+        foreach ($id in $byId.Keys) {
+            $workspace = $byId[$id]
+            if ($MappedOnly -and -not $workspace) { continue }
+            if ($ProjectPath -and (-not $workspace -or -not [string]::Equals($workspace.TrimEnd('\', '/'), $target, $pathComparison))) { continue }
+            $db = [IO.FileInfo]::new((Join-Path $conversations "$id.db"))
+            $log = [IO.FileInfo]::new((Join-Path $brain "$id\.system_generated\logs\transcript.jsonl"))
+            $updated = $null
+            if ($db.Exists) {
+                $updated = $db.LastWriteTimeUtc
+                $wal = [IO.FileInfo]::new("$($db.FullName)-wal")
+                if ($wal.Exists -and $wal.LastWriteTimeUtc -gt $updated) { $updated = $wal.LastWriteTimeUtc }
+            } else {
+                $db = [IO.FileInfo]::new((Join-Path $conversations "$id.pb"))
+                if ($db.Exists) { $updated = $db.LastWriteTimeUtc }
+            }
+            if ($log.Exists -and (-not $updated -or $log.LastWriteTimeUtc -gt $updated)) { $updated = $log.LastWriteTimeUtc }
+            if (-not $updated) { continue } # A stale cache entry is not activity.
+            [pscustomobject]@{
+                Id = $id; ProjectPath = $workspace; Updated = $updated; CanResume = $db.Exists
+                TranscriptPath = if ($log.Exists) { $log.FullName }
+            }
+        }
     }
 }
 
@@ -303,7 +375,7 @@ function script:Get-LnchAgentProjectEvidence {
         'claude' {
             foreach ($store in @($AgentState.Datastores | Where-Object { -not $SessionActivityOnly -and $_.Kind -eq 'global-state' -and $_.Readable })) {
                 try {
-                    $state = Get-Content -LiteralPath $store.Path -Raw | ConvertFrom-Json
+                    $state = Get-Content -LiteralPath $store.Path -Raw -Encoding UTF8 | ConvertFrom-Json
                     foreach ($property in @($state.projects.PSObject.Properties)) {
                         Add-LnchAgentProject $projects $property.Name $property.Name 'global-project-index' 0 $null 'verified'
                     }
@@ -338,7 +410,7 @@ function script:Get-LnchAgentProjectEvidence {
                 $slugs = @{}
                 if (Test-Path -LiteralPath $registryPath -PathType Leaf) {
                     try {
-                        $registry = Get-Content -LiteralPath $registryPath -Raw | ConvertFrom-Json
+                        $registry = Get-Content -LiteralPath $registryPath -Raw -Encoding UTF8 | ConvertFrom-Json
                         foreach ($property in @($registry.projects.PSObject.Properties)) {
                             $slug = [string]$property.Value
                             $slugs[$slug] = $true
@@ -356,7 +428,7 @@ function script:Get-LnchAgentProjectEvidence {
                         $marker = Join-Path $slugDir.FullName '.project_root'
                         if (Test-Path -LiteralPath $marker -PathType Leaf) {
                             try {
-                                $owner = (Get-Content -LiteralPath $marker -Raw).Trim()
+                                $owner = (Get-Content -LiteralPath $marker -Raw -Encoding UTF8).Trim()
                                 if ($SessionActivityOnly) {
                                     $chats = Join-Path $slugDir.FullName 'chats'
                                     $latest = if (Test-Path -LiteralPath $chats -PathType Container) {
@@ -379,6 +451,17 @@ function script:Get-LnchAgentProjectEvidence {
                 }
             }
         }
+        'antigravity' {
+            foreach ($chat in (Get-LnchAntigravityConversations $AgentState -MappedOnly:$SessionActivityOnly -ProjectPath $ProjectPath)) {
+                if ($chat.ProjectPath) {
+                    Add-LnchAgentProject $projects $chat.ProjectPath $chat.Id 'workspace-conversation-cache' 1 $chat.Updated
+                } else {
+                    Add-LnchAgentProject $projects $null $chat.Id 'local-conversation' 1 $chat.Updated 'unresolved'
+                    $completeness = 'partial'
+                }
+            }
+            if ($completeness -eq 'partial') { $notes += 'The Antigravity cache identifies only the latest conversation per workspace; other local conversations have no verified workspace.' }
+        }
         'aider' {
             if ($SessionActivityOnly) {
                 foreach ($directory in $KnownDirectories) {
@@ -400,7 +483,7 @@ function script:Get-LnchAgentProjectEvidence {
                 if (Test-Path -LiteralPath $legacy -PathType Container) {
                     foreach ($file in @(Get-ChildItem -LiteralPath $legacy -File -Recurse -Filter '*.json' -ErrorAction SilentlyContinue)) {
                         try {
-                            $session = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+                            $session = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
                             if ($SessionActivityOnly -and $session.parentID) { continue }
                             $directory = if ($session.directory) { $session.directory } elseif ($session.path -and $session.path.root) { $session.path.root } else { $null }
                             if ($directory) { Add-LnchAgentProject $projects $directory $session.id 'legacy-session-json' 1 $file.LastWriteTimeUtc 'verified' }
@@ -411,7 +494,7 @@ function script:Get-LnchAgentProjectEvidence {
             $command = if ($AgentState.Executable) { $AgentState.Executable } else { $null }
             if ($command) {
                 try {
-                    $raw = (& $command session list --format json 2>$null) -join [Environment]::NewLine
+                    $raw = [string](Get-LnchCommandOutput -Path $command -Arguments @('session', 'list', '--format', 'json'))
                     $start = $raw.IndexOf('[')
                     $end = $raw.LastIndexOf(']')
                     if ($start -ge 0 -and $end -ge $start) {
@@ -493,6 +576,21 @@ function script:Get-LnchNativeAgentActivity {
     $activityByProject
 }
 
+function script:Test-LnchNativeSession {
+    # Whether the agent has a session of its own to resume in this exact directory.
+    param([Parameter(Mandatory)][string]$Agent, [Parameter(Mandatory)][string]$Directory)
+    $state = [pscustomobject]@{
+        Agent      = $Agent
+        Status     = 'available'
+        # The agent only looks in its configured store, not in the others lnch scans.
+        Datastores = @(Get-LnchAgentDatastoreCandidates -Agent $Agent | Where-Object Source -ne 'default-scan')
+        Executable = $null
+    }
+    $evidence = Get-LnchAgentProjectEvidence -AgentState $state -KnownDirectories @($Directory) -SessionActivityOnly -ProjectPath $Directory
+    $key = Get-LnchProjectKey $Directory
+    @($evidence.Projects | Where-Object { $_.Path -and $_.SessionCount -gt 0 -and (Get-LnchProjectKey $_.Path) -eq $key }).Count -gt 0
+}
+
 function script:Merge-LnchDiscoveredProjects {
     param([object[]]$Agents)
     $workspaces = @{}
@@ -542,8 +640,8 @@ function script:Merge-LnchDiscoveredProjects {
 
 function global:Get-LnchProjectInventory {
     [CmdletBinding()]
-    param()
-    $datastores = @(Get-LnchAgentDatastores)
+    param([switch]$SkipVersion)
+    $datastores = @(Get-LnchAgentDatastores -SkipVersion:$SkipVersion)
     $knownDirectories = @(Get-LnchDiscoveryDirectories)
     $results = @{}
 

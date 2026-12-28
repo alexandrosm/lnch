@@ -278,6 +278,29 @@ lnch -Tabs -Json | Set-Content -LiteralPath $SessionsFile -Encoding utf8
     if ($LASTEXITCODE -ne 23) { throw "managed child hid the agent's failure status: $LASTEXITCODE`n$($failureOutput -join [Environment]::NewLine)" }
     Write-Host 'PASS installed inline and managed child exit status'
 
+    # One prompt has to stay one argument in both PowerShell versions, for a program,
+    # an npm-style .ps1 shim, and a batch file, where cmd could run what follows "&".
+    $env:LNCH_ACCEPTANCE_EXIT_CODE = '0'
+    Copy-Item -LiteralPath (Join-Path $bin 'omp.exe') -Destination (Join-Path $bin 'argument-log.exe')
+    '& "$PSScriptRoot\argument-log.exe" $args' | Set-Content -LiteralPath (Join-Path $bin 'claude.ps1') -Encoding ascii
+    "@echo off`r`n`"%~dp0argument-log.exe`" %*" | Set-Content -LiteralPath (Join-Path $bin 'codex.cmd') -Encoding ascii
+    $prompts = @('print "hello world" twice', 'look in C:\my folder\', 'fix "a & echo INJECTED" now', 'a&b', 'say "C:\dir\" and "done"', '"hello world"', '5" pipe')
+    $quoteScript = Join-Path $testRoot 'quote.ps1'
+    foreach ($engine in @('powershell.exe', 'pwsh')) {
+        if (-not (Get-Command $engine -CommandType Application -ErrorAction SilentlyContinue)) { continue }
+        foreach ($agent in @('omp', 'claude', 'codex')) {
+            foreach ($prompt in $prompts) {
+                Remove-Item -LiteralPath $agentLog -Force -ErrorAction SilentlyContinue
+                ". '$InstallDir\Lnch.ps1'`r`nlnch existing :new '$prompt' -Agent $agent -Here" | Set-Content -LiteralPath $quoteScript -Encoding utf8
+                $null = & $engine -NoProfile -ExecutionPolicy Bypass -File $quoteScript 2>&1
+                $record = @(Get-Content -LiteralPath $agentLog | Where-Object { $_ -like 'ARGS64=*' })
+                $received = @($record[0].Substring(7) -split ',' | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })
+                if ($record.Count -ne 1 -or $received.Count -ne 1 -or $received[0].Trim() -cne $prompt) { throw "$engine sent $agent the prompt [$prompt] as [$($received -join '] [')]" }
+            }
+        }
+    }
+    Write-Host 'PASS installed prompts with quotes, backslashes and ampersands'
+
     Write-Host 'PASS installed real child processes'
     Write-Host 'PASS installed dynamic and explicit roots'
     Write-Host 'PASS installed paths with spaces and Unicode'

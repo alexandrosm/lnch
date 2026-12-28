@@ -1,6 +1,6 @@
 # lnch remote bootstrap for PowerShell / cmd boxes:
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm <this-url> | iex"
-# Optional: -Version vX.Y.Z pins a tagged release (default: latest release,
+# Optional: -Version vX.Y.Z installs that tagged release (default: latest release,
 # falling back to the main branch when the API is unreachable).
 # Tagged downloads are SHA256-verified against the release's SHA256SUMS.
 param(
@@ -22,7 +22,21 @@ if ([string]::Equals($dest, [IO.Path]::GetPathRoot($dest), [StringComparison]::O
 $legacyDest = Join-Path $HOME '.project-starter'
 $headers = @{ 'User-Agent' = 'lnch-bootstrap' }
 
+# Nobody can answer a credential prompt while an agent launch is waiting.
+if ($ContinueLaunch) { $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never' }
+
+function Get-LnchInstalledVersion {
+    $engine = Join-Path $dest 'Lnch.ps1'
+    if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) { return $null }
+    $match = [regex]::Match([IO.File]::ReadAllText($engine), '\$script:LnchVersion\s*=\s*''([^'']+)''')
+    $match.Groups[1].Value -as [version]
+}
+
 $isGitCheckout = Test-Path -LiteralPath (Join-Path $dest '.git')
+if ($isGitCheckout -and $Version -and $Version -ne 'main') {
+    throw "'$dest' is a Git checkout, so a release cannot be installed over it. To switch it to $Version, run: git -C `"$dest`" checkout $Version"
+}
+$upToDate = $false
 if (-not $Version -and -not $isGitCheckout) {
     Write-Host 'resolving latest release...'
     try {
@@ -33,8 +47,12 @@ if (-not $Version -and -not $isGitCheckout) {
         Write-Warning 'could not reach the GitHub API; falling back to the main branch'
         $Version = 'main'
     }
+    # An install from main carries the version of the release before it, so equal
+    # counts as current too: a launch must never replace newer code with older.
+    $installed = Get-LnchInstalledVersion
+    $latest = ($Version -replace '^v', '') -as [version]
+    $upToDate = $ContinueLaunch -and $installed -and $latest -and $installed -ge $latest
 }
-
 
 function Get-LnchFileSha256([string]$Path) {
     # raw .NET hash: immune to cmdlet/module availability in stripped hosts
@@ -55,6 +73,8 @@ if ($isGitCheckout) {
     Write-Host 'updating existing clone...'
     git -C $dest pull --ff-only
     if ($LASTEXITCODE -ne 0) { throw "git pull failed with exit code $LASTEXITCODE" }
+} elseif ($upToDate) {
+    Write-Host "lnch v$installed is up to date"
 } else {
     # Each invocation owns its downloads, including the checksum manifest.
     $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ('lnch-update-' + [guid]::NewGuid().ToString('N'))
@@ -94,16 +114,25 @@ if ($isGitCheckout) {
 
         # Replace shipped files, never the enclosing directory: users may keep
         # custom agents.json and projects under an installed lnch root.
+        # Lnch.ps1 carries the version, so it goes last: an interrupted copy must not
+        # look like a finished update.
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        Copy-Item -Path (Join-Path $unpacked '*') -Destination $dest -Recurse -Force
+        Copy-Item -Path (Join-Path $unpacked '*') -Destination $dest -Recurse -Force -Exclude 'Lnch.ps1'
+        Copy-Item -LiteralPath (Join-Path $unpacked 'Lnch.ps1') -Destination $dest -Force
     } finally {
         Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
 # The command and shell shims already point at this installation. A launch-time
-# update must not rewrite profiles or registry hooks on every agent invocation.
-if ($ContinueLaunch) { return }
+# update must not rewrite profiles or registry hooks on every agent invocation. The
+# cmd hook file is generated, though, so an update alone would never repair it.
+if ($ContinueLaunch) {
+    if (Test-Path -LiteralPath (Join-Path $dest 'shell\lnch-cmd-autorun.bat') -PathType Leaf) {
+        & (Join-Path $dest 'install-cmd.ps1') -RefreshHook
+    }
+    return
+}
 
 & (Join-Path $dest 'install.ps1')
 & (Join-Path $dest 'install-cmd.ps1')

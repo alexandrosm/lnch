@@ -20,7 +20,7 @@ function script:New-LnchTranscriptEvent {
     [pscustomobject][ordered]@{
         Id         = $Id
         ParentId   = $ParentId
-        Timestamp  = $(if ($Timestamp) { $activity = ConvertTo-LnchActivityTime $Timestamp; if ($activity) { $activity.ToString('o') } else { $null } } else { $null })
+        Timestamp  = ConvertTo-LnchTimestamp $Timestamp
         Kind       = $Kind
         Role       = $Role
         Text       = $Text
@@ -114,7 +114,7 @@ function script:Add-LnchStructuredContentEvents {
 function script:ConvertFrom-LnchOmpTranscript {
     param([object]$Session)
     $events = New-Object System.Collections.ArrayList; $losses = @{}; $tools = @{}
-    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath)) {
+    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath -Losses $losses)) {
         $record = $item.Value; $type = [string]$record.type
         switch ($type) {
             'message' {
@@ -141,7 +141,7 @@ function script:ConvertFrom-LnchOmpTranscript {
 function script:ConvertFrom-LnchClaudeTranscript {
     param([object]$Session)
     $events = New-Object System.Collections.ArrayList; $losses = @{}; $tools = @{}
-    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath)) {
+    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath -Losses $losses)) {
         $record = $item.Value; $type = [string]$record.type
         if ($record.isMeta -or $record.isSidechain) { Add-LnchTranscriptLoss $losses 'claude-meta-or-sidechain' 'Claude meta and sidechain records are excluded from the main transcript.'; continue }
         if ($type -in @('user', 'assistant') -and $record.message) {
@@ -165,7 +165,7 @@ function script:ConvertFrom-LnchCodexTranscript {
     param([object]$Session)
     $events = New-Object System.Collections.ArrayList; $losses = @{}; $tools = @{}; $seenText = @{}
     $parent = $null
-    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath)) {
+    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath -Losses $losses)) {
         $record = $item.Value; $payload = $record.payload; $recordType = [string]$record.type
         $id = "codex-$($item.Line)"; $timestamp = $record.timestamp
         if ($recordType -eq 'turn_context' -and $payload.model) {
@@ -211,8 +211,8 @@ function script:ConvertFrom-LnchCodexTranscript {
 }
 
 function script:ConvertFrom-LnchGeminiMessages {
-    param([object[]]$Messages, [object]$Session)
-    $events = New-Object System.Collections.ArrayList; $losses = @{}; $tools = @{}; $index = 0; $parent = $null
+    param([object[]]$Messages, [object]$Session, [hashtable]$Losses = @{})
+    $events = New-Object System.Collections.ArrayList; $tools = @{}; $index = 0; $parent = $null
     foreach ($message in @($Messages)) {
         $index++; $id = if ($message.id) { $message.id } else { "gemini-$index" }; $type = [string]$message.type
         if ($type -in @('user', 'gemini', 'info', 'error', 'warning')) {
@@ -234,12 +234,13 @@ function script:ConvertFrom-LnchGeminiMessages {
 function script:ConvertFrom-LnchGeminiTranscript {
     param([object]$Session)
     if ([System.IO.Path]::GetExtension($Session.TranscriptPath) -eq '.json') {
-        $conversation = Get-Content -LiteralPath $Session.TranscriptPath -Raw | ConvertFrom-Json
+        $conversation = Get-Content -LiteralPath $Session.TranscriptPath -Raw -Encoding UTF8 | ConvertFrom-Json
         return ConvertFrom-LnchGeminiMessages @($conversation.messages) $Session
     }
-    $records = @(Read-LnchJsonlRecords $Session.TranscriptPath)
+    $losses = @{}
+    $records = @(Read-LnchJsonlRecords $Session.TranscriptPath -Losses $losses)
     $messages = @($records.Value | Where-Object { $_.type -in @('user', 'gemini', 'info', 'error', 'warning') })
-    $result = ConvertFrom-LnchGeminiMessages $messages $Session
+    $result = ConvertFrom-LnchGeminiMessages $messages $Session $losses
     $events = New-Object System.Collections.ArrayList
     foreach ($transcriptEvent in $result.Events) { $events.Add($transcriptEvent) | Out-Null }
     foreach ($item in $records) {
@@ -260,7 +261,7 @@ function script:ConvertFrom-LnchAiderTranscript {
         Add-LnchTranscriptEvent $Target (New-LnchTranscriptEvent $id $ParentRef.Value $null $(if ($CurrentRole -eq 'tool') { 'tool-result' } else { 'message' }) $CurrentRole $text $null $null $null $null $null $null 'markdown' $Counter.Value)
         $ParentRef.Value = $id
     }
-    foreach ($line in @(Get-Content -LiteralPath $Session.TranscriptPath -ErrorAction SilentlyContinue)) {
+    foreach ($line in @(Get-Content -LiteralPath $Session.TranscriptPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
         if ($line.StartsWith('# ')) { continue }
         if ($line.StartsWith('#### ')) {
             Add-LnchAiderBuffer $events $role $buffer ([ref]$index) ([ref]$parent); $buffer = @($line.Substring(5)); $role = 'user'; continue
@@ -304,10 +305,11 @@ function script:ConvertFrom-LnchOpenCodeTranscript {
     if ($Session.Source -eq 'native-session-list') {
         $state = Get-LnchAgentDatastores | Where-Object Agent -eq 'opencode' | Select-Object -First 1
         if (-not $state.Executable) { throw 'OpenCode transcript export requires an installed opencode CLI.' }
-        $raw = (& $state.Executable export $Session.NativeId 2>$null) -join [Environment]::NewLine
+        $raw = Get-LnchCommandOutput -Path $state.Executable -Arguments @('export', $Session.NativeId)
+        if (-not $raw) { throw "opencode could not export session $($Session.NativeId)." }
         return ConvertFrom-LnchOpenCodeData ($raw | ConvertFrom-Json)
     }
-    $sessionInfo = Get-Content -LiteralPath $Session.TranscriptPath -Raw | ConvertFrom-Json
+    $sessionInfo = Get-Content -LiteralPath $Session.TranscriptPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $storageRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Session.TranscriptPath))
     $messageRoots = @((Join-Path $storageRoot "message\$($Session.NativeId)"), (Join-Path $storageRoot "session\message\$($Session.NativeId)"))
     $messages = @()
@@ -315,10 +317,10 @@ function script:ConvertFrom-LnchOpenCodeTranscript {
         if (-not (Test-Path -LiteralPath $messageRoot -PathType Container)) { continue }
         foreach ($messageFile in @(Get-ChildItem -LiteralPath $messageRoot -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
             try {
-                $info = Get-Content -LiteralPath $messageFile.FullName -Raw | ConvertFrom-Json; $parts = @()
+                $info = Get-Content -LiteralPath $messageFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json; $parts = @()
                 foreach ($partRoot in @((Join-Path $storageRoot "part\$($info.id)"), (Join-Path $storageRoot "session\part\$($Session.NativeId)\$($info.id)"))) {
                     if (Test-Path -LiteralPath $partRoot -PathType Container) {
-                        foreach ($partFile in @(Get-ChildItem -LiteralPath $partRoot -File -Filter '*.json' -ErrorAction SilentlyContinue)) { try { $parts += Get-Content -LiteralPath $partFile.FullName -Raw | ConvertFrom-Json } catch { } }
+                        foreach ($partFile in @(Get-ChildItem -LiteralPath $partRoot -File -Filter '*.json' -ErrorAction SilentlyContinue)) { try { $parts += Get-Content -LiteralPath $partFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { } }
                     }
                 }
                 $messages += [pscustomobject]@{ info = $info; parts = $parts }
@@ -331,7 +333,7 @@ function script:ConvertFrom-LnchOpenCodeTranscript {
 function script:ConvertFrom-LnchQwenTranscript {
     param([object]$Session)
     $events = New-Object System.Collections.ArrayList; $losses = @{}; $tools = @{}
-    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath)) {
+    foreach ($item in @(Read-LnchJsonlRecords $Session.TranscriptPath -Losses $losses)) {
         $record = $item.Value; $id = if ($record.uuid) { $record.uuid } else { "qwen-$($item.Line)" }
         if ($record.type -in @('user', 'assistant', 'tool_result')) {
             $role = if ($record.type -eq 'tool_result') { 'tool' } else { $record.type }
@@ -355,6 +357,54 @@ function script:ConvertFrom-LnchQwenTranscript {
             if ($text) { Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent $id $record.parentUuid $record.timestamp 'message' $role $text $null $null $null $null $null $record.model $record.type $item.Line) }
         } elseif ($record.type -eq 'system') {
             Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent $id $record.parentUuid $record.timestamp $(if ($record.subtype -eq 'rewind') { 'reset' } else { 'system' }) 'system' (Get-LnchTextFromContent $record.systemPayload) $null $null $null $null $null $null $record.subtype $item.Line)
+        }
+    }
+    [pscustomobject]@{ Events = $events.ToArray(); Losses = ConvertFrom-LnchLossMap $losses }
+}
+
+function script:ConvertFrom-LnchAntigravityTranscript {
+    param($Session)
+    $events = New-Object System.Collections.ArrayList; $losses = @{}
+    foreach ($item in (Read-LnchJsonlRecords $Session.TranscriptPath -Losses $losses)) {
+        $step = $item.Value
+        $type = [string]$step.type
+        $id = if ($null -ne $step.step_index) { "step-$($step.step_index)" } else { "line-$($item.Line)" }
+        $event = @{ Id = $id; Timestamp = $step.created_at; SourceType = $type; SourceLine = $item.Line }
+        switch ($type) {
+            'USER_INPUT' {
+                if ($step.source -ne 'USER_EXPLICIT') {
+                    Add-LnchTranscriptLoss $losses 'non-user-input' 'A generated input was not attributed to the user.'
+                    continue
+                }
+                $text = Get-LnchAntigravityUserText $step.content
+                Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent @event -Kind message -Role user -Text $text)
+                if ($text -ne $step.content) { Add-LnchTranscriptLoss $losses 'prompt-envelope' 'The CLI request wrapper and generated metadata were excluded from the user message.' }
+            }
+            'PLANNER_RESPONSE' {
+                if ($step.content) { Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent @event -Kind message -Role assistant -Text $step.content) }
+                $n = 0
+                foreach ($call in $step.tool_calls) {
+                    $n++; $event.Id = "$id-call-$n"
+                    $arguments = @{}
+                    foreach ($field in $call.args.PSObject.Properties) {
+                        $value = $field.Value
+                        if ($value -is [string]) {
+                            try { $value = (ConvertFrom-Json -InputObject ('{"value":' + $value + '}') -ErrorAction Stop).value } catch { }
+                        }
+                        $arguments[$field.Name] = $value
+                    }
+                    Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent @event -Kind tool-call -Role assistant -ToolName $call.name -Arguments $arguments)
+                }
+            }
+            { $_ -in @('CODE_ACTION', 'RUN_COMMAND') } {
+                # The display log does not identify the originating call; do not invent an association.
+                Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent @event -Kind tool-result -Role tool -Result $step.content)
+            }
+            'CHECKPOINT' { Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent @event -Kind compaction -Role system -Text $step.content) }
+            { $_ -in @('CONVERSATION_HISTORY', 'SYSTEM_MESSAGE') } {
+                Add-LnchTranscriptEvent $events (New-LnchTranscriptEvent @event -Kind system -Role system -Text $step.content)
+            }
+            default { Add-LnchTranscriptLoss $losses "unsupported-record:$type" 'An Antigravity display-log step was not normalized.' }
         }
     }
     [pscustomobject]@{ Events = $events.ToArray(); Losses = ConvertFrom-LnchLossMap $losses }
@@ -384,6 +434,7 @@ function global:Get-LnchSessionTranscript {
         'claude'   { ConvertFrom-LnchClaudeTranscript $session }
         'codex'    { ConvertFrom-LnchCodexTranscript $session }
         'gemini'   { ConvertFrom-LnchGeminiTranscript $session }
+        'antigravity' { ConvertFrom-LnchAntigravityTranscript $session }
         'aider'    { ConvertFrom-LnchAiderTranscript $session }
         'opencode' { ConvertFrom-LnchOpenCodeTranscript $session }
         'qwen'     { ConvertFrom-LnchQwenTranscript $session }

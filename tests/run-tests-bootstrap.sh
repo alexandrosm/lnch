@@ -107,6 +107,8 @@ tar -xOzf "$FIXTURE_TAR" lnch-main/Lnch.ps1 | cmp - "$dest/Lnch.ps1" || fail 'ma
     git config --global "url.$upstream.insteadOf" https://github.com/alexandrosm/lnch.git
     bootstrap main
     [[ -d "$HOME/.lnch/.git" && $(git -C "$HOME/.lnch" rev-parse HEAD) == "$(git -C "$ROOT" rev-parse HEAD)" ]] || fail 'fresh main install is not a usable checkout'
+    if bootstrap vtest 2> "$WORK/pinned.txt"; then fail 'a requested version was ignored on a checkout'; fi
+    grep -q 'checkout vtest' "$WORK/pinned.txt" || fail 'refused version came without the command to use'
 )
 
 cat > "$WORK/bin/wslpath" <<'STUB'

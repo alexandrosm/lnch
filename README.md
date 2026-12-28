@@ -18,11 +18,13 @@ creates the project folder, runs `git init`, seeds an **AGENTS.md** skeleton (th
 irm https://raw.githubusercontent.com/alexandrosm/lnch/main/bootstrap.ps1 | iex
 ```
 
-Pin a release and SHA256-verify it:
+Install a specific release, SHA256-verified:
 
 ```powershell
 & ~\.lnch\bootstrap.ps1 -Version v1.5.0   # after initial install
 ```
+
+The next launch updates it again unless `LNCH_NO_UPDATE_CHECK=1` is set. On a Git checkout, `-Version` changes nothing and prints the `git checkout` command to use instead.
 
 **bash / zsh (Git Bash, WSL)** — one command:
 
@@ -46,8 +48,8 @@ Existing project-starter shell hooks and settings migrate automatically: profile
 
 | Shell | Entry | Notes |
 |---|---|---|
-| PowerShell 5.1 / 7+ | native function | `-Yolo` / `-Here`; stays in project dir after `-Here` sessions |
-| bash / zsh (Git Bash, WSL) | sourced shim | `--yolo` / `--here`; cwd not preserved after `--here` (child process) |
+| PowerShell 5.1 / 7+ | native function | `-Yolo` / `-Here`; returns to the folder you launched from |
+| bash / zsh (Git Bash, WSL) | sourced shim | `--yolo` / `--here`; runs in a child process, so your folder never changes |
 | cmd.exe | doskey macro via HKCU AutoRun | **interactive sessions only** — scripted `cmd /c lnch ...` is untouched |
 
 All three drive one engine (`Lnch.ps1`), so resume detection, the capability registry, metadata, and pickers behave identically everywhere.
@@ -59,10 +61,11 @@ All three drive one engine (`Lnch.ps1`), so resume detection, the capability reg
 | `lnch` | Open the live dashboard; select a project and press `Enter` to open it in a new tab |
 | `lnch <name>` | Create (or reopen) `<root>\<name>` and auto-resume its owning agent in the current terminal by default |
 | `lnch <name> words...` | Extra words become the agent's initial prompt *and* are saved as the project's intent |
+| `lnch <name> :new` | Reopen a project with a fresh session instead of resuming |
 | `lnch <name> :<verb>` | Capability verbs (see below) — may appear anywhere among the words |
 | `lnch <name> ... -Yolo` / `--yolo` | Shorthand for `:yolo` |
 | `lnch <name> ... -Here` / `--here` | Force the current terminal, overriding a saved terminal mode |
-| `lnch <name> -Agent <name>` / `--agent` | Force the agent for a new project |
+| `lnch <name> -Agent <name>` / `--agent` | Choose the agent for this launch, even when reopening a project |
 | `lnch <name> -GitName <name> -GitEmail <email>` / `--git-name ... --git-email ...` | Set the new repository's local Git author identity explicitly |
 | `lnch -SetDefaultAgent <name>` / `--default-agent` | Persist the default agent (`none` clears) |
 | `lnch <name> -TerminalMode <mode>` / `--terminal <mode>` | Choose `inline` (default for named launches), `tab`, `split-right`, `split-down`, or `new-window` |
@@ -72,18 +75,23 @@ All three drive one engine (`Lnch.ps1`), so resume detection, the capability reg
 | `lnch -Tabs [-Prune] [-Json]` / `lnch --tabs [--prune] [--json]` | Inspect the child-process and terminal-identity runtime ledger |
 | `lnch -Top [-Json]` / `lnch --top [--json]` | Open the live project/agent dashboard, or emit one normalized JSON snapshot |
 | `lnch <name> -NoDashboard` / `--no-dashboard` | Return to the invoking shell after handoff instead of opening the dashboard |
+| `lnch -Help` / `--help` / `-h` | List commands, verbs, and options |
 | `lnch -Version` / `--version` / `-v` | Print engine version |
 | `lnch -Doctor` / `--doctor` | Audit tools, agents, capability matrix, hooks |
-| `lnch -Discover` / `--discover` | Locate the executable and private datastore candidates for all seven built-in agents |
+| `lnch -Discover` / `--discover` | Locate the executable and private datastore candidates for each built-in agent |
 | `lnch -Discover -Json` / `--discover --json` | Emit the versioned discovery document for automation |
 | `lnch -Sessions [-Name <project>] [-Agent <agent>] [-IncludeChildren] [-Json]` / `--sessions [project] [--include-children]` | List normalized native sessions; child/subagent sessions are hidden by default |
 | `lnch -Transcript <agent:id> [-Json]` / `--transcript <agent:id>` | Explicitly decode one native transcript into the normalized event schema |
 
+Options can come before or after the name, as `--agent claude` or `--agent=claude`. An option lnch does not know is an error rather than part of the prompt, and so is a command such as `--version` among the prompt words. If any word of a prompt starts with `-`, put the whole prompt in quotes: `lnch my-app "add a --version flag"`.
+
 ### Project creation
 
-New projects choose their agent in this order: explicit `-Agent` → persisted default → sole installed agent → **interactive picker over installed agents** → omp fallback.
+New projects choose their agent in this order: explicit `-Agent` → persisted default → sole installed agent → **interactive picker over installed agents** → omp fallback. The agent and terminal settings are checked first, so a mistyped value creates nothing.
 
-Every repository initialized by lnch receives repository-local `user.name` and `user.email` values; lnch never changes global Git configuration. In an interactive shell, the identity picker offers the configured `gitIdentity` default, global Git identity, `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, the authenticated GitHub CLI profile (privacy-safe `users.noreply.github.com` and public-email choices), and custom name/email entry. Press `Enter` for the first choice. Non-interactive launches use the first valid default; `-GitName` plus `-GitEmail` (or `--git-name` plus `--git-email`) always win. Set `LNCH_NO_GH_IDENTITY=1` to skip GitHub profile discovery.
+An existing folder that already belongs to a Git repository, its own or one above it, is opened as it is. lnch runs `git init` only for new projects, folders without a repository, and folders the repository above them ignores.
+
+Every repository initialized by lnch receives repository-local `user.name` and `user.email` values; lnch never changes global Git configuration. In an interactive shell, the identity picker offers the configured `gitIdentity` default, global Git identity, `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`, the authenticated GitHub CLI profile (privacy-safe `users.noreply.github.com` and public-email choices), and custom name/email entry. Press `Enter` for the first choice. Non-interactive launches, and folders opened from the dashboard, use the first valid default; `-GitName` plus `-GitEmail` (or `--git-name` plus `--git-email`) always win. Set `LNCH_NO_GH_IDENTITY=1` to skip GitHub profile discovery.
 
 ### Agent top dashboard
 
@@ -102,7 +110,7 @@ Model is shown only when it was explicitly pinned with `:model`; otherwise it re
 | Type, `Backspace` | Edit the focused project-name or custom-identity field |
 | `Tab` / `Shift-Tab` | Move between project, agent, identity, and custom name/email fields |
 | `Left` / `Right` | Cycle installed agents or discovered Git identities on the focused choice field |
-| `Enter` | Open the selected existing project in a new tab; inside the form, validate and create the new project in the configured managed terminal |
+| `Enter` | Open the selected existing project in a new tab; inside the form, validate and create the new project in the configured managed terminal. If the tab fails or nothing starts in it, the footer says why |
 | `R` | Measure project disk usage and refresh immediately |
 | `Q` / `Esc` | Leave the dashboard and return to the invoking shell |
 
@@ -116,7 +124,7 @@ Inline launches run the agent and post-create hooks inside the project, then res
 
 Inline CLI launches preserve the agent's exit code through the PowerShell entry script and bash/cmd shims, so shell conditionals can detect failures. Managed child processes also return the agent's exit code when they finish; the parent managed launch reports terminal handoff, not the eventual agent result.
 
-Immediately before the agent process starts, lnch runs the full update synchronously in the final execution context. Inline launches update in the invoking shell; managed launches update inside the new tab after handoff. Git checkouts run `git pull --ff-only` even when the version number is unchanged. Archive installs resolve the latest tagged release and SHA256-verify its download; a failed release lookup never silently falls back to unverified `main` during a launch. Concurrent launches serialize through `%APPDATA%\lnch\update.lock`. This path updates the payload without rewriting shell profiles or registry hooks. Success or failure is reported, then the requested agent starts either way. Set `LNCH_NO_UPDATE_CHECK=1` to disable automatic updating.
+Immediately before the agent process starts, lnch runs the full update synchronously in the final execution context. Inline launches update in the invoking shell; managed launches update inside the new tab after handoff. Git checkouts run `git pull --ff-only` even when the version number is unchanged. Archive installs look up the latest tagged release and, if it is newer than the installed version, SHA256-verify and install it; a launch never replaces a newer install with an older release, and a failed release lookup never silently falls back to unverified `main`. Concurrent launches serialize through `%APPDATA%\lnch\update.lock`. This path updates the payload without rewriting shell profiles or registry hooks. An update gets 20 seconds, including any wait for another launch's update, and is then stopped. Success or failure is reported, then the requested agent starts either way. Set `LNCH_NO_UPDATE_CHECK=1` to disable automatic updating.
 
 For managed launches, `lnch` treats terminal hosts as replaceable transport adapters. Parent and child exchange a schema-versioned JSON envelope under `%LOCALAPPDATA%\lnch\runtime\launches` (override with `LNCH_RUNTIME_DIR`); the child consumes that file, verifies the exact project directory, and publishes lifecycle receipts under `runtime\sessions`. Prompt arrays, capability verbs, resolved root, selected agent, launch policy, and a unique launch ID therefore survive spaces, Unicode, and concurrent launches without process-global `LNCH_NAME`/`LNCH_PROMPT` variables.
 
@@ -176,7 +184,7 @@ The selected WT-compatible executable receives `--inheritEnvironment` for new-ta
 
 ### ⚠️ `-Yolo` safety
 
-`-Yolo` appends each agent's auto-approval flag (e.g. `--approval-mode yolo`, `--dangerously-skip-permissions`). The agent will then **execute commands without asking you**. It is opt-in per invocation by design — never the default — and its effect is limited to the session it flags.
+`-Yolo` appends each agent's auto-approval flag (e.g. `--approval-mode yolo`, `--dangerously-skip-permissions`). The agent will then **execute commands without asking you**. For Codex, the flag (`--dangerously-bypass-approvals-and-sandbox`) also turns off its sandbox. It is opt-in per invocation by design — never the default — and its effect is limited to the session it flags.
 
 ## Capabilities (the tent)
 
@@ -184,16 +192,17 @@ One verb vocabulary, normalized across every agent. Each agent's registry entry 
 
 | Verb | Meaning |
 |---|---|
-| `:resume` | Explicit form of the default resume behavior; does not add a second resume flag |
-| `:pick` | Resume this project, choosing among past sessions |
+| `:new` | Start a fresh session instead of resuming |
+| `:resume` | Resume even if lnch finds no session for this folder; does not add a second resume flag |
+| `:pick` | Resume this project, choosing among past sessions; prompt words are dropped with a warning, because agents read them as the session to open |
 | `:yolo` | Auto-approve everything (same as `-Yolo`) |
 | `:plan` | Planning approvals where supported |
-| `:edits` | Auto-accept file edits only (Claude) |
+| `:edits` | Auto-accept file edits only (Claude and Antigravity) |
 | `:model <value>` | Pin the model for this session |
 
 Example: `lnch my-app :plan sketch the API` — planning approvals on whatever agent owns `my-app`.
 
-`:pick` (or `:resume-pick`) takes precedence over `:resume` when both are supplied.
+`:pick` (or `:resume-pick`) takes precedence over `:resume` when both are supplied. An agent without a session picker warns and resumes its last session.
 
 `lnch -Doctor` renders the capability matrix and checks project-root writability using a uniquely named, self-cleaning temporary file.
 
@@ -210,11 +219,15 @@ Generated `CLAUDE.md` files and matching folder names under another project root
 
 The dashboard uses the same selection rules for idle projects, sharing a native-history inventory for up to 15 seconds; launches always inspect fresh history. Active managed projects continue to display their running agents.
 
-Known limits: Gemini CLI has no trustworthy resume flag, so it relaunches fresh; Codex cannot take a prompt alongside resume, so extra words are dropped with a warning.
+Claude and Gemini exit with an error when told to resume a folder they have no session for, so lnch starts them fresh there. Aider cannot open its chat with a prompt: it handles the prompt and exits, and the next launch continues from that history.
 
 ## Agents
 
-Built-in registry: **omp, claude, codex, gemini, aider, opencode, qwen**. An optional `agents.json` next to `Lnch.ps1` merges over the built-ins using the v2 caps shape:
+Built-in registry: **omp, claude, codex, gemini, antigravity, aider, opencode, qwen**.
+
+`lnch my-app --agent antigravity` launches Google's **Antigravity CLI** (`agy`), not the desktop editor or Gemini CLI. Add words to send an initial prompt and stay interactive. Reopening the project continues its last conversation; use `/resume` inside Antigravity to pick a different one. `lnch --default-agent antigravity` makes it the default for new projects. See Google's [CLI reference](https://antigravity.google/docs/cli/reference/) and [workspace resume guide](https://antigravity.google/docs/cli/commands/resume/).
+
+An optional `agents.json` next to `Lnch.ps1` merges over the built-ins using the v2 caps shape. Anything an entry leaves out keeps its built-in mapping, and a capability set to `null` is removed:
 
 ```json
 {
@@ -236,7 +249,7 @@ Run `lnch -Doctor` for the live capability matrix on your machine.
 
 ## Datastore discovery
 
-`lnch --discover` performs a read-only Level Zero and One inventory for **omp, claude, codex, gemini, aider, opencode, and qwen**. Level Zero resolves native environment overrides, OMP profiles, XDG roots, split Qwen config/runtime roots, OpenCode config/data/cache/state roots, executable paths, agent versions, existence, path type, and readability.
+`lnch --discover` performs a read-only Level Zero and One inventory for the built-in agents. Level Zero resolves native environment overrides, OMP profiles, XDG roots, split Qwen config/runtime roots, OpenCode config/data/cache/state roots, executable paths, agent versions, existence, path type, and readability.
 
 Level One extracts each agent's known projects from native indexes, JSONL headers, ownership markers, project-local fingerprints, or a supported native listing command. Paths are canonicalized and reconciled into one workspace entry with a provisional `workspace:<hash>` identity, source agents, native keys, evidence sources, last activity, existence, and confidence. Unresolvable encoded records remain visible under their owning agent instead of being silently discarded.
 
@@ -252,7 +265,7 @@ Project-local discovery includes the primary root and all configured secondary r
 
 ## Sessions and normalized transcripts
 
-Level Two catalogs native sessions for all seven agents without copying them. Session schema `1` includes `agent:id` reference, native ID, reconciled project identity/path, title, timestamps, parent/fork, model, archived/active state when knowable, transcript path/availability, native resume command, source, and confidence.
+Level Two catalogs native sessions without copying them. Session schema `1` includes `agent:id` reference, native ID, reconciled project identity/path, title, timestamps, parent/fork, model, archived/active state when the agent records it (omp does not record whether a session is still open), transcript path/availability, native resume command, source, and confidence.
 
 ```powershell
 lnch --sessions
@@ -269,7 +282,7 @@ $all = Get-LnchSessionInventory -Agent codex -IncludeChildren
 
 This distinction matters for multi-agent runtimes: one user Codex session can spawn hundreds of internal worker threads, which are not independent user sessions.
 
-Level Three decodes one explicitly selected native transcript into ordered events: messages, reasoning summaries, tool calls/results, model changes, compaction, reset, and system boundaries. Every event retains source type/line and parent identity where available; unsupported native records become counted loss entries rather than disappearing silently.
+Level Three decodes one explicitly selected native transcript into ordered events: messages, reasoning summaries, tool calls/results, model changes, compaction, reset, and system boundaries. Every event retains source type/line and parent identity where available; unsupported or unreadable native records become counted loss entries rather than disappearing silently.
 
 ```powershell
 lnch --transcript omp:01abc... --json
@@ -277,6 +290,8 @@ $transcript = Get-LnchSessionTranscript -Reference 'claude:<session-id>'
 ```
 
 Transcript output can contain source prompts, file contents, command output, and credentials previously exposed to an agent. It is never emitted by ordinary discovery and should be handled as confidential data. Aider's Markdown source necessarily loses structured tools and timestamps; OpenCode current-database decoding uses its native exporter when installed.
+
+Antigravity's `~/.gemini/antigravity-cli/cache/last_conversations.json` identifies only the latest conversation per workspace. `lnch --sessions --agent antigravity` also lists local conversations without a known workspace; those never affect last-agent selection. `lnch --transcript antigravity:<id>` reads the CLI's display log when present. A database without that log can be resumed with `agy --conversation <id>`, but lnch cannot show its transcript.
 
 ## Agent state map
 
@@ -302,7 +317,7 @@ User config lives in `%APPDATA%\lnch\config.json`:
 }
 ```
 
-`secondaryProjectRoots` are searched in order after the primary root and are included in dashboard snapshots, tab completion, project discovery, and session discovery. `postCreate` commands run inside freshly created project directories (failures warn, never block).
+`secondaryProjectRoots` are searched in order after the primary root and are included in dashboard snapshots, tab completion, project discovery, and session discovery. `postCreate` commands run inside freshly created project directories; an error or a nonzero exit code warns, never blocks. If `config.json` is not valid JSON, lnch warns and ignores it, and `--default-agent` refuses to overwrite it.
 
 ## Requirements
 
@@ -310,10 +325,11 @@ Windows. PowerShell 5.1 or 7+ (engine). Optional: Windows Terminal (`wt`), a com
 
 ## Development
 
-Clone, then run the bundled engine, agent-selection, update, terminal-adapter, bootstrap, cross-shell, and installed-product suites. All use temporary workspaces and redirected configuration; the engine matrix temporarily replaces `agents.json` and restores it afterward, so run the suites sequentially:
+Clone, then run the bundled engine, agent-selection, update, terminal-adapter, bootstrap, cross-shell, and installed-product suites. All use temporary workspaces and redirected configuration. The engine matrix temporarily replaces `agents.json`, and the cross-shell suite temporarily installs its own cmd.exe hook; both put yours back afterward, so run the suites sequentially:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
+pwsh       -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests-agent-selection.ps1
 pwsh       -NoProfile -ExecutionPolicy Bypass -File tests\run-tests-agent-selection.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests-update.ps1

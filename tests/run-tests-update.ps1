@@ -91,6 +91,29 @@ exit /b 0
     Remove-Item -LiteralPath $env:LNCH_UPDATE_OBSERVED
     $result = Invoke-InstalledProcess (Join-Path $install 'entry.ps1') 'project --agent observer --here'
     Check 'real update failure is reported without preventing agent launch' ($result.ExitCode -eq 0 -and $result.Output -match 'lnch update failed' -and (Get-Content -LiteralPath $env:LNCH_UPDATE_OBSERVED -Raw).Trim() -eq 'managed-ready')
+
+    # A server that takes the connection and never answers, then a lock nobody releases.
+    $script:LnchUpdateTimeoutSeconds = 4
+    $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    try {
+        $silentUrl = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/lnch.git"
+        Invoke-TestGit @('-C', $install, 'remote', 'set-url', 'origin', $silentUrl)
+        Remove-Item -LiteralPath $env:LNCH_UPDATE_OBSERVED
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $output = (& ${function:lnch} project -Agent observer -Here 3>&1) -join ' '
+        Check 'unresponsive server is given up on' ($watch.Elapsed.TotalSeconds -lt 15 -and $output -match 'lnch update failed \(not finished after 4 seconds\)' -and (Test-Path -LiteralPath $env:LNCH_UPDATE_OBSERVED))
+        Start-Sleep -Milliseconds 500
+        $leftover = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'git%'" | Where-Object { $_.CommandLine -like "*$silentUrl*" })
+        Check 'abandoned update leaves no git process behind' ($leftover.Count -eq 0)
+    } finally { $listener.Stop() }
+    $lock = [IO.File]::Open((Join-Path $env:LNCH_CONFIG_DIR 'update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        Remove-Item -LiteralPath $env:LNCH_UPDATE_OBSERVED
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $output = (& ${function:lnch} project -Agent observer -Here 3>&1) -join ' '
+        Check 'waiting for another update is bounded' ($watch.Elapsed.TotalSeconds -lt 15 -and $output -match 'still running elsewhere' -and (Test-Path -LiteralPath $env:LNCH_UPDATE_OBSERVED))
+    } finally { $lock.Dispose() }
 } finally {
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $before[$name], 'Process') }
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue

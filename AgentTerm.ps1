@@ -22,7 +22,7 @@ function script:Get-LnchAgentTermConnection {
     param([Parameter(Mandatory)][string]$AgentTermHome)
     $lockPath = Get-LnchAgentTermLockPath -AgentTermHome $AgentTermHome
     if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { return $null }
-    try { $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json } catch { return $null }
+    try { $lock = Get-Content -LiteralPath $lockPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
     if (-not $lock.pid -or -not $lock.port -or -not $lock.token) { return $null }
     try { $null = Get-Process -Id ([int]$lock.pid) -ErrorAction Stop } catch { return $null }
     $hostName = if ([string]::IsNullOrWhiteSpace([string]$lock.host) -or $lock.host -eq '0.0.0.0') { '127.0.0.1' } elseif ($lock.host -eq '::') { '::1' } else { [string]$lock.host }
@@ -153,15 +153,7 @@ function global:Invoke-LnchAgentTerm {
                 }
                 Set-LnchLaunchTerminalIdentity -Context $context -Backend agentterm -Identity $tab.id -SessionId $tab.session_id -ProcessId ([int]$tab.pid)
             }
-            $receipt = Wait-LnchTerminalReceipt -Context $context
-            $isReady = [int]$context.Terminal.ReadinessTimeoutMs -eq 0 -or $null -ne $receipt
-            $results.Add([pscustomobject][ordered]@{
-                Context  = $context
-                Accepted = $true
-                Ready    = $isReady
-                Receipt  = $receipt
-                Error    = if ($isReady) { $null } else { 'child readiness timeout' }
-            }) | Out-Null
+            $results.Add((New-LnchAcceptedLaunchResult -Context $context)) | Out-Null
         } catch {
             $results.Add([pscustomobject]@{ Context = $context; Accepted = $false; Ready = $false; Receipt = $null; Error = "AgentTerm launch failed: $_" }) | Out-Null
         }

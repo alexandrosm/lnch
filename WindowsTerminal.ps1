@@ -59,10 +59,11 @@ function script:ConvertTo-LnchRestoredContext {
     foreach ($required in @('Project', 'Directory', 'Root', 'Agent')) {
         if ([string]::IsNullOrWhiteSpace([string]$Receipt.$required)) { throw "launch receipt missing $required" }
     }
+    $startedAt = ConvertTo-LnchTimestamp $Receipt.StartedAt
     [pscustomobject][ordered]@{
         Schema        = 1
         LaunchId      = $LaunchId
-        CreatedAt     = $(if ($Receipt.StartedAt) { [string]$Receipt.StartedAt } else { (Get-Date).ToUniversalTime().ToString('o') })
+        CreatedAt     = $(if ($startedAt) { $startedAt } else { (Get-Date).ToUniversalTime().ToString('o') })
         Name          = [string]$Receipt.Project
         Directory     = [System.IO.Path]::GetFullPath([string]$Receipt.Directory)
         Root          = [System.IO.Path]::GetFullPath([string]$Receipt.Root)
@@ -260,7 +261,7 @@ function global:Receive-LnchLaunchContext {
     if ($launchFileObserved) {
         try { Move-Item -LiteralPath $path -Destination $claimedPath -ErrorAction Stop } catch { }
         if (Test-Path -LiteralPath $claimedPath -PathType Leaf) {
-            try { $context = Get-Content -LiteralPath $claimedPath -Raw | ConvertFrom-Json } finally { Remove-Item -LiteralPath $claimedPath -Force -ErrorAction SilentlyContinue }
+            try { $context = Get-Content -LiteralPath $claimedPath -Raw -Encoding UTF8 | ConvertFrom-Json } finally { Remove-Item -LiteralPath $claimedPath -Force -ErrorAction SilentlyContinue }
         }
     }
     if ($null -eq $context) {
@@ -277,7 +278,7 @@ function global:Receive-LnchLaunchContext {
             try { $restoreAcquired = $restoreMutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $restoreAcquired = $true }
             if (-not $restoreAcquired) { throw "launch restore claim timed out: $LaunchId" }
             if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw "launch context not found: $LaunchId" }
-            try { $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json } catch { throw "invalid launch receipt: $LaunchId" }
+            try { $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { throw "invalid launch receipt: $LaunchId" }
             $context = ConvertTo-LnchRestoredContext -Receipt $receipt -LaunchId $LaunchId
             if (-not $context.AlreadyActive) { Write-LnchTerminalReceipt -Context $context -State restoring | Out-Null }
         } finally {
@@ -332,13 +333,29 @@ function script:Wait-LnchTerminalReceipt {
     while ($watch.ElapsedMilliseconds -lt $timeout) {
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             try {
-                $receipt = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+                $receipt = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($receipt.LaunchId -eq $Context.LaunchId -and $receipt.State -in @('child-started', 'agent-running', 'agent-exited', 'failed')) { return $receipt }
             } catch { }
         }
         Start-Sleep -Milliseconds 50
     }
     $null
+}
+
+function script:New-LnchAcceptedLaunchResult {
+    # The terminal took the launch; whether anything started is up to the child's receipt.
+    param([Parameter(Mandatory)]$Context)
+    $receipt = Wait-LnchTerminalReceipt -Context $Context
+    $problem = if ($receipt -and $receipt.State -eq 'failed') { "child failed: $($receipt.ErrorMessage)" }
+        elseif (-not $receipt -and [int]$Context.Terminal.ReadinessTimeoutMs -gt 0) { 'child readiness timeout' }
+        else { $null }
+    [pscustomobject][ordered]@{
+        Context  = $Context
+        Accepted = $true
+        Ready    = -not $problem
+        Receipt  = $receipt
+        Error    = $problem
+    }
 }
 
 function script:Add-LnchWtActionArguments {
@@ -453,17 +470,19 @@ function global:Invoke-LnchWindowsTerminal {
         }
         $terminalOutput = @(& $TerminalCommand.Source @($arguments.ToArray()) 2>&1)
         $terminalExitCode = $LASTEXITCODE
-        $accepted = $terminalExitCode -eq 0
         foreach ($context in @($windowGroup.Group)) {
-            $receipt = if ($accepted) { Wait-LnchTerminalReceipt -Context $context } else { $null }
-            $ready = $accepted -and ([int]$context.Terminal.ReadinessTimeoutMs -eq 0 -or $null -ne $receipt)
-            $results.Add([pscustomobject][ordered]@{
-                Context  = $context
-                Accepted = $accepted
-                Ready    = $ready
-                Receipt  = $receipt
-                Error    = if (-not $accepted) { "$($TerminalCommand.Name) exited with $terminalExitCode`: $($terminalOutput -join ' ')" } elseif (-not $ready) { 'child readiness timeout' } else { $null }
-            }) | Out-Null
+            $result = if ($terminalExitCode -eq 0) {
+                New-LnchAcceptedLaunchResult -Context $context
+            } else {
+                [pscustomobject][ordered]@{
+                    Context  = $context
+                    Accepted = $false
+                    Ready    = $false
+                    Receipt  = $null
+                    Error    = "$($TerminalCommand.Name) exited with $terminalExitCode`: $($terminalOutput -join ' ')"
+                }
+            }
+            $results.Add($result) | Out-Null
         }
     }
     $results.ToArray()
@@ -474,7 +493,7 @@ function global:Get-LnchTerminalSessions {
     param([switch]$Prune)
     $now = (Get-Date).ToUniversalTime()
     foreach ($file in @(Get-ChildItem -LiteralPath (Get-LnchReceiptDirectory) -File -Filter '*.json' -ErrorAction SilentlyContinue)) {
-        try { $receipt = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json } catch { continue }
+        try { $receipt = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
         $processAlive = Test-LnchReceiptProcessActive -Receipt $receipt
         $active = $receipt.State -in @('restoring', 'child-started', 'agent-running') -and $processAlive
         $stale = $receipt.State -in @('restoring', 'child-started', 'agent-running') -and -not $processAlive

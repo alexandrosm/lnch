@@ -79,6 +79,22 @@ try {
     try { & (Join-Path $repo 'bootstrap.ps1') -Destination $protected -ContinueLaunch } catch { $rejected = $true }
     Check 'automatic update fails closed when release lookup fails' ($rejected -and (Get-Content -LiteralPath $sentinel -Raw).Trim() -eq '# original engine')
 
+    # What a launch does with an install that is older than, equal to, or newer than the release.
+    Set-Item Function:\Invoke-RestMethod -Value { [pscustomobject]@{ tag_name = 'v99.0.0' } }
+    $downloadState.Hash = $validHash
+    foreach ($case in @(@('98.9.9', $true), @('99.0.0', $false), @('99.0.1', $false))) {
+        $versioned = Join-Path $temp "installed-$($case[0])"
+        New-Item -ItemType Directory -Path (Join-Path $versioned 'shell') -Force | Out-Null
+        $marker = "`$script:LnchVersion = '$($case[0])' # installed copy"
+        Set-Content -LiteralPath (Join-Path $versioned 'Lnch.ps1') -Value $marker -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $versioned 'install-cmd.ps1') -Value 'param([switch]$RefreshHook) if ($RefreshHook) { Set-Content (Join-Path $PSScriptRoot refreshed) yes }' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $versioned 'shell\lnch-cmd-autorun.bat') -Value 'rem old hook' -Encoding ascii
+        & (Join-Path $repo 'bootstrap.ps1') -Destination $versioned -ContinueLaunch
+        $replaced = (Get-Content -LiteralPath (Join-Path $versioned 'Lnch.ps1') -Raw).Trim() -ne $marker
+        Check "launch update of $($case[0]) with v99.0.0 released replaces it: $($case[1])" ($replaced -eq $case[1])
+        if (-not $case[1]) { Check "current install $($case[0]) still gets its cmd hook refreshed" (Test-Path -LiteralPath (Join-Path $versioned 'refreshed')) }
+    }
+
     $malformed = Join-Path $temp 'malformed'
     New-Item -ItemType Directory -Path $malformed -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $malformed 'unrelated.txt') -Value 'not an lnch release'
@@ -99,8 +115,58 @@ try {
     Set-Content -LiteralPath (Join-Path $clone 'install-cmd.ps1') -Value '# Isolated fixture.'
     Set-Content -LiteralPath (Join-Path $clone 'install.sh') -Value 'exit 0' -Encoding ascii
     $rejected = $false
-    try { & (Join-Path $repo 'bootstrap.ps1') -Version v99.0.0 -Destination $clone -ContinueLaunch 2>$null } catch { $rejected = $true }
+    try { & (Join-Path $repo 'bootstrap.ps1') -Destination $clone -ContinueLaunch 2>$null } catch { $rejected = $true }
     Check 'failed git pull does not run installers' ($rejected -and -not (Test-Path -LiteralPath (Join-Path $clone 'install-ran')))
+    $reason = ''
+    try { & (Join-Path $repo 'bootstrap.ps1') -Version v99.0.0 -Destination $clone } catch { $reason = [string]$_ }
+    Check 'requested version is not ignored on a checkout' ($reason -match 'is a Git checkout' -and $reason -match 'checkout v99\.0\.0' -and -not (Test-Path -LiteralPath (Join-Path $clone 'install-ran')))
+
+    # Profiles keep every byte that is not ours, in whatever encoding they were written.
+    $documents = Join-Path $temp 'documents'
+    $modern = Join-Path $documents 'PowerShell\profile.ps1'
+    $windows = Join-Path $documents 'WindowsPowerShell\profile.ps1'
+    New-Item -ItemType Directory -Path (Split-Path $modern), (Split-Path $windows) -Force | Out-Null
+    $prompt = "`$prompt = '" + [char]0x276F + ' ' + [char]0x03BB + "'"
+    $contents = @{
+        'UTF-8 with mark'  = [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes("$prompt`r`n")
+        'UTF-8'            = [Text.Encoding]::UTF8.GetBytes("$prompt`n")
+        'UTF-16 with mark' = [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes("$prompt`r`n")
+        'ANSI'             = [byte[]](0x24, 0x78, 0x3D, 0x27, 0xE9, 0x27, 0x0D, 0x0A)
+    }
+    foreach ($name in $contents.Keys) {
+        foreach ($file in @($modern, $windows)) { [IO.File]::WriteAllBytes($file, $contents[$name]) }
+        & (Join-Path $repo 'install.ps1') -Documents $documents | Out-Null
+        & (Join-Path $repo 'install.ps1') -Documents $documents | Out-Null
+        $installedText = [IO.File]::ReadAllText($modern)
+        & (Join-Path $repo 'install.ps1') -Documents $documents -Remove | Out-Null
+        $same = @(@($modern, $windows) | Where-Object { [Convert]::ToBase64String([IO.File]::ReadAllBytes($_)) -eq [Convert]::ToBase64String($contents[$name]) }).Count -eq 2
+        Check "$name profile survives installing twice and removing" ($same -and [regex]::Matches($installedText, '# lnch\r\n').Count -eq 1)
+    }
+
+    # An apostrophe, and characters the two PowerShell versions encode differently.
+    foreach ($folder in @("O'Brien", ('caf' + [char]0x00E9 + ' ' + [char]0x03A9))) {
+        $odd = Join-Path $temp $folder
+        New-Item -ItemType Directory -Path $odd -Force | Out-Null
+        Copy-Item -Path (Join-Path $repo '*.ps1') -Destination $odd
+        Remove-Item -LiteralPath $modern, $windows -Force
+        & (Join-Path $odd 'install.ps1') -Documents $documents | Out-Null
+        foreach ($shell in @(@('pwsh', $modern), @('powershell.exe', $windows))) {
+            if (-not (Get-Command $shell[0] -ErrorAction SilentlyContinue)) { continue }
+            $loaded = & $shell[0] -NoProfile -ExecutionPolicy Bypass -Command ". '$($shell[1])'; [bool](Get-Command lnch -ErrorAction SilentlyContinue)"
+            Check "$($shell[0]) profile loads an install in a folder with $(if ($folder -match "'") { 'an apostrophe' } else { 'non-ASCII characters' })" ("$loaded" -eq 'True')
+        }
+    }
+
+    # The generated cmd hook is replaced without a look at the registry.
+    $hookHome = Join-Path $temp 'hook'
+    New-Item -ItemType Directory -Path (Join-Path $hookHome 'shell') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repo 'install-cmd.ps1') -Destination $hookHome
+    $hookFile = Join-Path $hookHome 'shell\lnch-cmd-autorun.bat'
+    Set-Content -LiteralPath $hookFile -Value 'set "LNCH_CL=%cmdcmdline%"' -Encoding ascii
+    $autoRun = { (Get-ItemProperty 'HKCU:\Software\Microsoft\Command Processor' -Name AutoRun -ErrorAction SilentlyContinue).AutoRun }
+    $autoRunBefore = & $autoRun
+    & (Join-Path $hookHome 'install-cmd.ps1') -RefreshHook
+    Check 'hook refresh repairs the file and leaves the registry alone' ((Get-Content -LiteralPath $hookFile -Raw) -notmatch '%cmdcmdline%' -and (& $autoRun) -eq $autoRunBefore)
     Check 'bootstrap cleans owned temporary files' (@(Get-ChildItem -LiteralPath $env:TEMP -Force).Count -eq 0)
 } finally {
     Set-Variable HOME -Value $originalHome -Force

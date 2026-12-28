@@ -58,12 +58,28 @@ try {
     (Get-Item -LiteralPath $otherFile).LastWriteTimeUtc = $epoch.AddMinutes(4)
     Check 'same basename in another root is not usage evidence' ((Get-ProjectAgent $project) -eq 'omp')
 
+    $agyStore = Join-Path $env:LNCH_DISCOVERY_HOME '.gemini\antigravity-cli'
+    $agyCache = Join-Path $agyStore 'cache\last_conversations.json'
+    $agyId = '1c34c13c-7b8f-430c-bf71-f697708b0479'
+    $agyDb = Join-Path $agyStore "conversations\$agyId.db"
+    New-Item -ItemType Directory -Force -Path (Split-Path $agyCache), (Split-Path $agyDb) | Out-Null
+    New-Item -ItemType File -Path $agyDb, "$agyDb-wal" | Out-Null
+    (Get-Item -LiteralPath $agyDb).LastWriteTimeUtc = $epoch
+    (Get-Item -LiteralPath "$agyDb-wal").LastWriteTimeUtc = $epoch.AddMinutes(5)
+    @{ $otherProject = $agyId } | ConvertTo-Json | Set-Content -LiteralPath $agyCache
+    Check 'Antigravity in another root does not displace this project' ((Get-ProjectAgent $project) -eq 'omp')
+    @{ $project = $agyId } | ConvertTo-Json | Set-Content -LiteralPath $agyCache
+    Check 'Antigravity workspace with recent WAL activity is selected' ((Get-ProjectAgent $project) -eq 'antigravity')
+    (Get-Item -LiteralPath "$agyDb-wal").LastWriteTimeUtc = $epoch
+    Check 'global Antigravity cache timestamp is not workspace activity' ((Get-ProjectAgent $project) -eq 'omp')
+
     $empty = Join-Path $env:LNCH_PROJECTS_DIR 'scaffold-only'
     New-Item -ItemType Directory -Path $empty -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $empty 'CLAUDE.md') -Value '@AGENTS.md'
     Check 'generated instruction file does not select Claude' ((Get-ProjectAgent $empty) -eq 'omp')
     $out = & $launch demo -Agent claude -Here
-    Check 'explicit agent overrides existing project history' (($out -join ' ') -match '\[claude-stub\] args=-c')
+    # Only a subagent and another folder have Claude sessions, neither of which it can resume here.
+    Check 'explicit agent overrides existing project history' (@($out | Where-Object { ([string]$_).Trim() -eq '[claude-stub] args=' }).Count -eq 1)
     $metadata = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
     Check 'successful launch records usage without losing workspace identity' ($metadata.agent -eq 'claude' -and $metadata.lastUsed -and $metadata.id -eq 'stable-project')
     Check 'confirmed launch beats older native sessions' ((Get-ProjectAgent $project) -eq 'claude')
