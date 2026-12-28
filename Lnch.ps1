@@ -36,7 +36,7 @@
 #             --transcript <agent:session-id> [--json]
 
 $script:LnchRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$script:LnchVersion = '1.6.1'
+$script:LnchVersion = '1.7.0'
 $script:KnownVerbs = @('new', 'pick', 'yolo', 'plan', 'edits', 'resume', 'resume-pick', 'model')
 $script:BuiltInAgentNames = @('omp', 'claude', 'codex', 'gemini', 'antigravity', 'aider', 'opencode', 'qwen')
 . (Join-Path $script:LnchRoot 'NativeCommand.ps1')

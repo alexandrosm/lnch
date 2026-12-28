@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## v1.7.0
 
-- **Fixed data loss from the cmd.exe hook, present since v0.2.0.** When another program ran `cmd /c "A && B"`, the hook ran `B` an extra time first, even if `A` was going to fail; a command like `findstr x f > t && move t f` could empty `f`. Run `install-cmd.ps1` again to repair an existing hook; otherwise the second agent launch after updating repairs it.
+- **Fixed data loss from the cmd.exe hook, present since v0.2.0.** When another program ran `cmd /c "A && B"`, the hook ran `B` an extra time first, even if `A` was going to fail; a command like `findstr x f > t && move t f` could empty `f`. Rerun the PowerShell or cmd install command to repair an existing hook; otherwise lnch repairs it within two agent launches after updating.
 - Claude and Gemini no longer fail on folders they have no session for, including a retry after a failed first launch. Added `:new` to start a fresh session in any project.
 - Opening a folder without a Git repository from the dashboard no longer hangs on a hidden prompt. The dashboard now reports why a launch failed, says when a tab opened but nothing started in it, and clears rows of removed projects.
 - Creating a project from the dashboard works with a detected Git identity; before, `Enter` did nothing unless the custom identity was selected. Box corners, status marks and non-Latin project names are drawn correctly.
